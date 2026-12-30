@@ -1516,9 +1516,20 @@ app.get('/favicon.ico', function semFavicon(req, res) {
 // Criacao/edicao de imagens (Google Imagen) para o iPad 1.
 // POST /api/image { prompt, imagem? } -> { imagem(base64 JPEG ~<=640px), mimeType }
 // ===========================================================================
-// Modelos com suporte nativo a imagem via generateContent (AI Studio).
+// Modelos atuais com suporte nativo a imagem via generateContent (AI Studio).
+// Os modelos legados Imagen (:predict) foram desativados pela Google.
 const IMAGEN_MODELO = process.env.IMAGEN_MODELO || 'gemini-3.1-flash-image';
-const IMAGEN_LARGURA_MAX = 640;
+const IMAGEN_LARGURA_MAX = 512;
+
+// Le o codigo HTTP do erro do SDK do Google (erro.status ou erro.error.code).
+function codigoStatusGemini(erro) {
+  if (!erro) return 0;
+  if (typeof erro.status === 'number') return erro.status;
+  if (erro.error && typeof erro.error.code === 'number') return erro.error.code;
+  const msg = String((erro.message || '') + ' ' + JSON.stringify(erro.error || {}));
+  if (/429|quota|resource.?exhausted/i.test(msg)) return 429;
+  return 0;
+}
 
 function extrairImagemDeResposta(resposta) {
   const candidatos = (resposta && resposta.candidates && resposta.candidates.length > 0)
@@ -1585,13 +1596,15 @@ app.post('/api/image', async function criarOuEditarImagem(req, res) {
       res.status(erro.status).json({ erro: erro.publico });
       return;
     }
-    const status = Number(erro && erro.status) || 0;
+    const status = codigoStatusGemini(erro);
     if (status === 429) {
-      res.status(429).json({ erro: 'O limite de uso das imagens desta chave foi atingido no Google. Verifique o plano/billing no Google AI Studio e tente novamente.' });
+      res.status(429).json({ erro: 'O limite de uso das imagens desta chave foi atingido no Google (HTTP 429). Verifique o plano/billing no Google AI Studio e tente novamente.' });
       return;
     }
     registrarErro(erro);
-    res.status(500).json({ erro: 'Nao foi possível gerar/editar a imagem agora. Tente novamente.' });
+    // Devolve o motivo real (sanitizado) para o iPad exibir em vez de mensagem generica.
+    const motivo = String((erro && erro.message) || 'erro desconhecido').slice(0, 200);
+    res.status(status >= 400 ? status : 500).json({ erro: 'Falha na API de imagens (HTTP ' + (status || 500) + '): ' + motivo });
   }
 });
 

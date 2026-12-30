@@ -214,6 +214,7 @@ static void LunaVoiceLogStep(NSString *step) {
 
 - (void)ensureVoiceThread;
 - (void)voiceThreadMain;
+- (void)configureAudioSessionOnMainThread;
 - (void)performOnVoiceThread:(dispatch_block_t)block;
 - (BOOL)hasVoiceThread;
 - (void)shutdownVoiceThread;
@@ -384,8 +385,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
             return;
         }
         LunaVoiceLogStep(@"permission: concedida (ou nao exigida no iOS 7)");
-        // Toda a inicializacao (sessao de audio, microfone, WebSocket) roda
-        // em segundo plano; a interface nunca e bloqueada.
+        // Configura a AVAudioSession (PlayAndRecord + setActive) NA MAIN THREAD
+        // antes de iniciar qualquer gravador/captura, conforme exigido no iOS 7.
+        [strongSelf configureAudioSessionOnMainThread];
+        // Toda a inicializacao (microfone, WebSocket) roda em segundo plano;
+        // a interface nunca e bloqueada.
         [strongSelf performOnVoiceThread:^{
             [strongSelf beginConnection];
         }];
@@ -453,9 +457,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (_audioSessionActive) {
         return YES;
     }
+    LunaVoiceLogStep(@"audio: setCategory PlayAndRecord");
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *error = nil;
     if (![session setCategory:AVAudioSessionCategoryPlayAndRecord error:&error]) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"audio: setCategory falhou: %@", [error localizedDescription]]);
         if (errorMessage != NULL) {
             *errorMessage = @"Não foi possível configurar o áudio para o modo de voz neste aparelho.";
         }
@@ -467,14 +473,39 @@ static void LunaVoiceOutputCallback(void *inUserData,
         UInt32 route = kAudioSessionOverrideAudioRoute_Speaker;
         AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(route), &route);
     }
+    LunaVoiceLogStep(@"audio: setActive YES");
     if (![session setActive:YES error:&error]) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"audio: setActive falhou: %@", [error localizedDescription]]);
         if (errorMessage != NULL) {
             *errorMessage = @"Não foi possível ativar o áudio para o modo de voz neste aparelho.";
         }
         return NO;
     }
     _audioSessionActive = YES;
+    LunaVoiceLogStep(@"audio: sessao ativa (PlayAndRecord)");
     return YES;
+}
+
+// Configura a AVAudioSession na main thread (exigido no iOS 7) antes de
+// iniciar qualquer captura/gravador, com @try/@catch e log de diagnostico.
+- (void)configureAudioSessionOnMainThread {
+    if ([NSThread isMainThread] == NO) {
+        dispatch_sync(dispatch_get_main_queue(), ^{
+            [self configureAudioSessionOnMainThread];
+        });
+        return;
+    }
+    LunaVoiceLogStep(@"audio: configurando AVAudioSession na main thread");
+    @try {
+        NSString *error = nil;
+        if ([self activateAudioSessionWithError:&error]) {
+            LunaVoiceLogStep(@"audio: AVAudioSession ativa na main thread");
+        } else {
+            LunaVoiceLogStep([NSString stringWithFormat:@"audio: AVAudioSession indisponivel: %@", error]);
+        }
+    } @catch (NSException *exception) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"EXC audio session: %@ %@", [exception name], [exception reason]]);
+    }
 }
 
 - (void)deactivateAudioSession {
@@ -513,7 +544,10 @@ static void LunaVoiceOutputCallback(void *inUserData,
     format.mChannelsPerFrame = 1;
     format.mBitsPerChannel = 16;
 
-    // O AudioQueue roda na run loop da thread de voz, nunca na main.
+    // Captura de microfone em PCM 16 kHz mono int16, buffers pequenos (50 ms),
+    // o formato de menor consumo de RAM para o iPad 1 (256 MB). O AudioQueue
+    // roda na run loop da thread de voz, nunca na main.
+    LunaVoiceLogStep(@"mic: AudioQueueNewInput (16 kHz mono)");
     CFRunLoopRef runLoop = _voiceRunLoop != NULL ? _voiceRunLoop : CFRunLoopGetMain();
     OSStatus status = AudioQueueNewInput(&format,
                                          LunaVoiceInputCallback,
@@ -524,6 +558,7 @@ static void LunaVoiceOutputCallback(void *inUserData,
                                          &_inputQueue);
     if (status != noErr || _inputQueue == NULL) {
         _inputQueue = NULL;
+        LunaVoiceLogStep([NSString stringWithFormat:@"mic: AudioQueueNewInput falhou status=%d", (int)status]);
         if (errorMessage != NULL) {
             *errorMessage = @"Não foi possível iniciar a captura do microfone neste aparelho.";
         }
@@ -546,11 +581,13 @@ static void LunaVoiceOutputCallback(void *inUserData,
     status = AudioQueueStart(_inputQueue, NULL);
     if (status != noErr) {
         [self disposeInputQueue];
+        LunaVoiceLogStep([NSString stringWithFormat:@"mic: AudioQueueStart falhou status=%d", (int)status]);
         if (errorMessage != NULL) {
             *errorMessage = @"Não foi possível iniciar o microfone. Feche outros aplicativos que estejam usando o áudio e tente novamente.";
         }
         return NO;
     }
+    LunaVoiceLogStep(@"mic: AudioQueueStart OK, capturando");
     return YES;
 }
 

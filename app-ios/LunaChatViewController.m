@@ -15,7 +15,7 @@ static NSString * const kLunaMessageCellIdentifier = @"LunaMessageCell";
 static NSString * const kLunaTypingCellIdentifier = @"LunaTypingCell";
 static NSInteger const kLunaConfigAlertTag = 1001;
 static NSUInteger const kLunaMaxMessageLength = 2000;
-static NSUInteger const kLunaMaxMessages = 200;
+static NSUInteger const kLunaMaxMessages = 20; // mantem so as ultimas 20 na tela (RAM limitada)
 
 static CGFloat const kLunaHeaderHeight = 52.0f;
 static CGFloat const kLunaHeaderButtonSize = 44.0f;
@@ -977,7 +977,20 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
-    // A interface usa miniaturas leves (ate 150 px) e no maximo 200 mensagens.
+    // iOS 7 avisou RAM baixa: libera caches/imagens/buffers nao essenciais para
+    // evitar o Jetsam no iPad 1 (256 MB).
+    @autoreleasepool {
+        self.imagePopover = nil;
+        if (self.pendingImageData != nil) {
+            self.pendingImageData = nil;
+        }
+        self.pendingImageThumbnail = nil;
+        // Mantem no maximo as ultimas mensagens na tela.
+        while ([self.messages count] > kLunaMaxMessages) {
+            [self.messages removeObjectAtIndex:0];
+        }
+        [self.tableView reloadData];
+    }
 }
 
 #pragma mark - Layout e teclado
@@ -1641,7 +1654,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                                        timeoutInterval:kLunaPingTimeoutSeconds];
     [request setHTTPMethod:@"GET"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/2.7" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/2.8" forHTTPHeaderField:@"User-Agent"];
     __weak LunaChatViewController *weakSelf = self;
     [NSURLConnection sendAsynchronousRequest:request
                                        queue:[NSOperationQueue mainQueue]
@@ -2190,7 +2203,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/2.7" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/2.8" forHTTPHeaderField:@"User-Agent"];
     [request setHTTPBody:body];
     body = nil;
 

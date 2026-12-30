@@ -238,7 +238,7 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
         hostHeader = [NSString stringWithFormat:@"%@:%lu", self.host, (unsigned long)self.port];
     }
     NSString *request = [NSString stringWithFormat:
-        @"GET %@ HTTP/1.1\r\nHost: %@\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %@\r\nSec-WebSocket-Version: 13\r\nUser-Agent: LunaIA/2.7\r\n\r\n",
+        @"GET %@ HTTP/1.1\r\nHost: %@\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %@\r\nSec-WebSocket-Version: 13\r\nUser-Agent: LunaIA/2.8\r\n\r\n",
         self.pathWithQuery, hostHeader, key];
     NSData *requestData = [request dataUsingEncoding:NSUTF8StringEncoding];
     if (requestData != nil) {
@@ -500,6 +500,9 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
     }
     uint8_t buffer[4096];
     while (!self.closed && [self.inputStream hasBytesAvailable]) {
+        // @autoreleasepool no loop de leitura: cada pacote/JSON temporario e
+        // liberado imediatamente, evitando acúmulo de RAM na thread de rede.
+        @autoreleasepool {
         NSInteger readBytes = [self.inputStream read:buffer maxLength:sizeof(buffer)];
         if (readBytes <= 0) {
             break;
@@ -517,6 +520,7 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
             [self failWithErrorMessage:@"Resposta de voz muito grande."];
             return;
         }
+        } // fim do @autoreleasepool do pacote
     }
 }
 

@@ -253,18 +253,24 @@ static void LunaVoiceInputCallback(void *inUserData,
                                    const AudioTimeStamp *inStartTime,
                                    UInt32 inNumberPacketDescriptions,
                                    const AudioStreamPacketDescription *inPacketDescs) {
-    LunaVoiceClient *client = (__bridge LunaVoiceClient *)inUserData;
-    if (client != nil) {
-        [client handleInputBuffer:inBuffer queue:inAQ];
+    // @autoreleasepool em thread continua: os NSData/NSString temporarios da
+    // captura sao liberados a cada callback, evitando inchar a RAM ate o Jetsam.
+    @autoreleasepool {
+        LunaVoiceClient *client = (__bridge LunaVoiceClient *)inUserData;
+        if (client != nil) {
+            [client handleInputBuffer:inBuffer queue:inAQ];
+        }
     }
 }
 
 static void LunaVoiceOutputCallback(void *inUserData,
                                     AudioQueueRef inAQ,
                                     AudioQueueBufferRef inBuffer) {
-    LunaVoiceClient *client = (__bridge LunaVoiceClient *)inUserData;
-    if (client != nil) {
-        [client handleOutputBuffer:inBuffer queue:inAQ];
+    @autoreleasepool {
+        LunaVoiceClient *client = (__bridge LunaVoiceClient *)inUserData;
+        if (client != nil) {
+            [client handleOutputBuffer:inBuffer queue:inAQ];
+        }
     }
 }
 
@@ -903,6 +909,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
     }
     [self.playbackDrainTimer invalidate];
     self.playbackDrainTimer = nil;
+    // Esvazia a fila intermediaria ao fim do turno para nao crescer durante a
+    // conversa (os bytes ja foram consumidos pelo AudioQueue).
+    if (_pendingOutput != nil) {
+        [_pendingOutput setLength:0];
+    }
     self.turnCompletePending = NO;
     self.speaking = NO;
     // Pequena pausa apos o ultimo buffer para o eco do alto-falante sumir;

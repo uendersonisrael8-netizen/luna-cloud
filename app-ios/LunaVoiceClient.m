@@ -457,6 +457,37 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (_audioSessionActive) {
         return YES;
     }
+    double iosVersion = [[[UIDevice currentDevice] systemVersion] doubleValue];
+    if (iosVersion < 8.0) {
+        // iOS 7: [AVAudioSession setActive:YES] crasha neste aparelho (crash nativo
+        // capturado pelo log antes desta linha). Usa a AudioSession legada do
+        // AudioToolbox, a mesma que o AudioQueue usa por baixo, estavel no iPad 1.
+        LunaVoiceLogStep(@"audio: iOS 7 usando AudioSession legada (AudioToolbox)");
+        AudioSessionInitialize(NULL, NULL, NULL, NULL);
+        UInt32 category = kAudioSessionCategory_PlayAndRecord;
+        OSStatus s = AudioSessionSetProperty(kAudioSessionProperty_AudioCategory, sizeof(category), &category);
+        if (s != noErr) {
+            LunaVoiceLogStep([NSString stringWithFormat:@"audio: category legada falhou status=%d", (int)s]);
+            if (errorMessage != NULL) {
+                *errorMessage = @"Não foi possível configurar o áudio para o modo de voz neste aparelho.";
+            }
+            return NO;
+        }
+        UInt32 route = kAudioSessionOverrideAudioRoute_Speaker;
+        AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(route), &route);
+        OSStatus a = AudioSessionSetActive(true);
+        LunaVoiceLogStep([NSString stringWithFormat:@"audio: AudioSessionSetActive(%d)", (int)a]);
+        if (a != noErr) {
+            if (errorMessage != NULL) {
+                *errorMessage = @"Não foi possível ativar o áudio para o modo de voz neste aparelho.";
+            }
+            return NO;
+        }
+        _audioSessionActive = YES;
+        LunaVoiceLogStep(@"audio: sessao legada ativa (PlayAndRecord)");
+        return YES;
+    }
+    // iOS 8+: AVAudioSession moderna.
     LunaVoiceLogStep(@"audio: setCategory PlayAndRecord");
     AVAudioSession *session = [AVAudioSession sharedInstance];
     NSError *error = nil;
@@ -469,9 +500,6 @@ static void LunaVoiceOutputCallback(void *inUserData,
     }
     if ([session respondsToSelector:@selector(overrideOutputAudioPort:error:)]) {
         [session overrideOutputAudioPort:AVAudioSessionPortOverrideSpeaker error:NULL];
-    } else {
-        UInt32 route = kAudioSessionOverrideAudioRoute_Speaker;
-        AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(route), &route);
     }
     LunaVoiceLogStep(@"audio: setActive YES");
     if (![session setActive:YES error:&error]) {
@@ -513,6 +541,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
         return;
     }
     _audioSessionActive = NO;
+    double iosVersion = [[[UIDevice currentDevice] systemVersion] doubleValue];
+    if (iosVersion < 8.0) {
+        AudioSessionSetActive(false);
+        return;
+    }
     AVAudioSession *session = [AVAudioSession sharedInstance];
     if ([session respondsToSelector:@selector(setActive:withOptions:error:)]) {
         [session setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:NULL];

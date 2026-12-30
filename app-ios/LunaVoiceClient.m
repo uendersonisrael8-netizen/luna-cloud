@@ -2,6 +2,7 @@
 #import "LunaVoiceSocket.h"
 #import <AVFoundation/AVFoundation.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <UIKit/UIKit.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -92,6 +93,35 @@ static NSData *LunaVoiceBase64Decode(NSString *string) {
         }
     }
     return output;
+}
+
+// Log de diagnostico passo a passo gravado em Documents/luna-voice-log.txt,
+// para identificar exatamente em que etapa o app para caso feche no iPad 1.
+static void LunaVoiceLogStep(NSString *step) {
+    @try {
+        NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+        if ([dirs count] == 0) {
+            return;
+        }
+        NSString *path = [[dirs lastObject] stringByAppendingPathComponent:@"luna-voice-log.txt"];
+        NSString *line = [NSString stringWithFormat:@"[%.0f] %@\n", ([[NSDate date] timeIntervalSince1970] * 1000.0), step];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if (data == nil) {
+            return;
+        }
+        NSFileHandle *handle = [NSFileHandle fileHandleForWritingAtPath:path];
+        if (handle == nil) {
+            [data writeToFile:path atomically:YES];
+        } else {
+            @try {
+                [handle seekToEndOfFile];
+                [handle writeData:data];
+            } @catch (NSException *inner) {
+            }
+            [handle closeFile];
+        }
+    } @catch (NSException *exception) {
+    }
 }
 
 @interface LunaVoiceClient () <LunaVoiceSocketDelegate> {
@@ -275,6 +305,7 @@ static void LunaVoiceOutputCallback(void *inUserData,
 #pragma mark - API publica
 
 - (void)startWithBaseURL:(NSString *)baseURL {
+    LunaVoiceLogStep([NSString stringWithFormat:@"startWithBaseURL: iOS %@ modelo=%@", [[UIDevice currentDevice] systemVersion], baseURL]);
     if (!self.stopped) {
         return;
     }
@@ -301,9 +332,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
             return;
         }
         if (!granted) {
+            LunaVoiceLogStep(@"permission: negada");
             [strongSelf finishWithMessage:@"Permissão de microfone negada. Ative o microfone em Ajustes e tente novamente. O chat por texto continua funcionando."];
             return;
         }
+        LunaVoiceLogStep(@"permission: concedida (ou nao exigida no iOS 7)");
         // Toda a inicializacao (sessao de audio, microfone, WebSocket) roda
         // em segundo plano; a interface nunca e bloqueada.
         [strongSelf performOnVoiceThread:^{
@@ -336,8 +369,14 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (self.stopped) {
         return;
     }
+    LunaVoiceLogStep(@"beginConnection: thread de voz ativa, abrindo conexao");
     self.connecting = YES;
-    [self openSocket];
+    @try {
+        [self openSocket];
+    } @catch (NSException *exception) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"EXC beginConnection: %@ %@", [exception name], [exception reason]]);
+        [self finishWithMessage:@"Não foi possível iniciar a conversa de voz neste aparelho."];
+    }
 }
 
 #pragma mark - Permissao e sessao de audio
@@ -809,7 +848,13 @@ static void LunaVoiceOutputCallback(void *inUserData,
                                                               selector:@selector(connectTimeoutFired:)
                                                               userInfo:nil
                                                                repeats:NO];
-    [socket connect];
+    LunaVoiceLogStep([NSString stringWithFormat:@"openSocket: conectando WebSocket a %@", urlString]);
+    @try {
+        [socket connect];
+    } @catch (NSException *exception) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"EXC openSocket: %@ %@", [exception name], [exception reason]]);
+        [self finishWithMessage:@"Não foi possível abrir a conexão de voz com o servidor."];
+    }
 }
 
 - (void)connectTimeoutFired:(NSTimer *)timer {
@@ -821,18 +866,30 @@ static void LunaVoiceOutputCallback(void *inUserData,
 }
 
 - (void)startAudioSessionAfterReady {
+    LunaVoiceLogStep(@"audio: iniciando sessao de audio (AVAudioSession)");
     NSString *error = nil;
-    if (![self activateAudioSessionWithError:&error]) {
-        [self finishWithMessage:error];
-        return;
-    }
-    if (![self createOutputQueueWithError:&error]) {
-        [self finishWithMessage:error];
-        return;
-    }
-    if (![self createInputQueueWithError:&error]) {
-        [self finishWithMessage:error];
-        return;
+    @try {
+        if (![self activateAudioSessionWithError:&error]) {
+            LunaVoiceLogStep([NSString stringWithFormat:@"audio: falha na sessao: %@", error]);
+            [self finishWithMessage:error];
+            return;
+        }
+        LunaVoiceLogStep(@"audio: sessao ativa, criando fila de saida");
+        if (![self createOutputQueueWithError:&error]) {
+            LunaVoiceLogStep([NSString stringWithFormat:@"audio: falha na saida: %@", error]);
+            [self finishWithMessage:error];
+            return;
+        }
+        LunaVoiceLogStep(@"audio: saida pronta, iniciando microfone");
+        if (![self createInputQueueWithError:&error]) {
+            LunaVoiceLogStep([NSString stringWithFormat:@"audio: falha no microfone: %@", error]);
+            [self finishWithMessage:error];
+            return;
+        }
+        LunaVoiceLogStep(@"audio: microfone iniciado, pronta para conversar");
+    } @catch (NSException *exception) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"EXC audio: %@ %@", [exception name], [exception reason]]);
+        [self finishWithMessage:@"Não foi possível preparar o áudio para o modo de voz neste aparelho."];
     }
 }
 

@@ -72,10 +72,19 @@ const VOZ_MAX_DURACAO_MS = 10 * 60 * 1000;
 const VOZ_INTERVALO_PING_MS = 25000;
 const VOZ_MAX_MENSAGEM_BYTES = 256 * 1024;
 const VOZ_MAX_TRECHO_AUDIO_BASE64 = 192000;
-const VOZ_MAX_TEXTO = 2000;
 const VOZ_PAUSA_RECONEXAO_MS = 800;
 const VOZ_MAX_RECONEXOES = 2;
 const VOZ_MAX_HANDLE = 512;
+
+// Deteccao automatica de fala (VAD) da propria Gemini Live API. A Luna fica
+// sempre ouvindo o audio real do microfone, mas o servidor so considera um
+// turno quando o Google detecta fala de verdade: sensibilidade minima para
+// inicio (evita disparo por ruido/silencio), pausa natural de 700 ms antes de
+// concluir a fala e look-back de 250 ms para nao cortar o inicio das palavras.
+const VOZ_VAD_INICIO = 'START_SENSITIVITY_LOW';
+const VOZ_VAD_FIM = 'END_SENSITIVITY_LOW';
+const VOZ_VAD_PREFIXO_MS = 250;
+const VOZ_VAD_SILENCIO_MS = 700;
 
 const PERSONALIDADE = [
   'Você é a Luna, uma assistente amigável, inteligente e direta.',
@@ -1078,7 +1087,9 @@ function contextoTextoDaSessao(req) {
 function instrucaoDeVoz(historicoTexto) {
   const partes = [
     PERSONALIDADE,
-    'Esta é uma conversa por voz em tempo real. Fale de forma natural, calorosa e concisa, como numa ligação telefônica.',
+    'Esta é uma conversa por voz em tempo real, como uma conversa natural entre duas pessoas. Você permanece em estado de escuta enquanto o modo de voz estiver ativo.',
+    'Só responda quando o áudio recebido contiver fala real da pessoa captada pelo microfone. Nunca inicie uma resposta por conta própria e não responda a silêncio, ruído ambiente, áudio vazio ou falsos disparos: nesses casos permaneça em silêncio e continue escutando.',
+    'Quando a pessoa terminar de falar, responda com voz natural, calorosa e concisa, como numa ligação telefônica. Ao terminar a resposta, volte automaticamente a escutar e aguarde a próxima fala da pessoa.',
     'Responda em frases curtas, uma ideia por vez, sem listas, sem numeração e sem ler símbolos ou formatação.',
     'Você não tem ferramentas nesta conversa por voz. Se precisar de dados em tempo real (clima, notícias, preços), diga com honestidade que não consegue verificar por voz e sugira perguntar por texto no chat.',
     contextoDataHora()
@@ -1256,6 +1267,16 @@ function iniciarSessaoDeVoz(ws, req) {
         languageCode: VOZ_IDIOMA,
         voiceConfig: { prebuiltVoiceConfig: { voiceName: VOZ_PADRAO } }
       },
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          disabled: false,
+          startOfSpeechSensitivity: VOZ_VAD_INICIO,
+          endOfSpeechSensitivity: VOZ_VAD_FIM,
+          prefixPaddingMs: VOZ_VAD_PREFIXO_MS,
+          silenceDurationMs: VOZ_VAD_SILENCIO_MS
+        },
+        activityHandling: 'START_OF_ACTIVITY_INTERRUPTS'
+      },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
       sessionResumption: estado.handle ? { handle: estado.handle } : {},
@@ -1363,7 +1384,12 @@ function iniciarSessaoDeVoz(ws, req) {
     if (tipo === 'audio') {
       if (!estado.pronto || !estado.sessaoGemini) return;
       const data = typeof msg.data === 'string' ? msg.data : '';
-      if (!data || data.length > VOZ_MAX_TRECHO_AUDIO_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return;
+      if (!data || data.length > VOZ_MAX_TRECHO_AUDIO_BASE64 || data.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return;
+      // Rejeita trechos vazios ou com quantidade impar de bytes: a Live API
+      // recebe exclusivamente PCM16 real do microfone, nunca gatilhos de texto.
+      const preenchimento = data.slice(-2) === '==' ? 2 : (data.slice(-1) === '=' ? 1 : 0);
+      const bytesAudio = (data.length / 4) * 3 - preenchimento;
+      if (bytesAudio < 2 || bytesAudio % 2 !== 0) return;
       try {
         estado.sessaoGemini.sendRealtimeInput({
           audio: { data: data, mimeType: 'audio/pcm;rate=' + VOZ_TAXA_ENTRADA }
@@ -1372,25 +1398,6 @@ function iniciarSessaoDeVoz(ws, req) {
         console.warn('[Luna] Falha ao enviar áudio para a Live API: ' + sanitizarDetalhe(erro && erro.message ? erro.message : String(erro)));
       }
       return;
-    }
-
-    if (tipo === 'text') {
-      if (!estado.pronto || !estado.sessaoGemini) return;
-      const mensagem = typeof msg.text === 'string' ? msg.text.trim() : '';
-      if (!mensagem || mensagem.length > VOZ_MAX_TEXTO) return;
-      try {
-        estado.sessaoGemini.sendRealtimeInput({ text: mensagem });
-      } catch (erro) {
-        console.warn('[Luna] Falha ao enviar texto para a Live API: ' + sanitizarDetalhe(erro && erro.message ? erro.message : String(erro)));
-      }
-      return;
-    }
-
-    if (tipo === 'audio_stream_end') {
-      if (!estado.pronto || !estado.sessaoGemini) return;
-      try {
-        estado.sessaoGemini.sendRealtimeInput({ audioStreamEnd: true });
-      } catch (erro) {}
     }
   });
 

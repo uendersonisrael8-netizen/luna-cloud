@@ -41,6 +41,8 @@ h1 { font-size: 26px; margin: 0; }
 .botao-voz { display: block; position: absolute; right: 5px; top: 50%; width: 40px; height: 40px; margin-top: -20px; padding: 0; background-color: #000000; color: #ffffff; border: 1px solid #000000; border-radius: 20px; text-align: center; cursor: pointer; overflow: hidden; }
 .botao-voz .icone-microfone { display: block; width: 20px; height: 20px; margin: 9px auto 0 auto; }
 .botao-voz.ativa { border-color: #ff8a8a; background-color: #1a1a1a; }
+.botao-voz.ouvindo { border-color: #7bd88f; }
+.botao-voz.falando { border-color: #ffb347; }
 .botao.encerrar-voz { background-color: #8f2f2f; color: #ffffff; }
 .voz-transcricao { display: block; min-height: 20px; margin: 0 0 10px 0; padding: 10px 12px; background-color: #151a22; border: 1px solid #344056; color: #dbe3ee; font-size: 15px; line-height: 1.4; white-space: pre-wrap; word-wrap: break-word; }
 </style>
@@ -109,9 +111,13 @@ h1 { font-size: 26px; margin: 0; }
   var vozEncerrar = document.getElementById('vozEncerrar');
   var vozTranscricao = document.getElementById('vozTranscricao');
   var vozEstado = 'inativo';
+  var vozFase = 'inativo';
   var vozGeracao = 0;
   var vozWs = null;
   var vozPronto = false;
+  var vozEcoCancelado = false;
+  var vozTurnoCompleto = false;
+  var vozTimerOuvindo = null;
   var vozContexto = null;
   var vozTaxaContexto = 44100;
   var vozFluxo = null;
@@ -646,13 +652,41 @@ h1 { font-size: 26px; margin: 0; }
     return 'Este navegador não tem suporte a microfone e áudio para o modo de voz. Use um navegador atualizado ou o app Luna IA. O chat por texto continua funcionando.';
   }
 
+  function textoEstadoVoz() {
+    if (vozEstado === 'conectando') {
+      return 'Conectando ao modo de voz...';
+    }
+    if (vozEstado !== 'ativo') {
+      return '';
+    }
+    if (!vozPronto) {
+      return 'Reconectando a voz...';
+    }
+    if (vozFase === 'falando') {
+      return 'Luna está falando...';
+    }
+    if (vozFase === 'recebendo') {
+      return 'Ouvindo você...';
+    }
+    return 'Ouvindo — fale com a Luna.';
+  }
+
   function atualizarUiVoz() {
     var ativa;
+    var classe;
     if (!vozBotao) {
       return;
     }
     ativa = (vozEstado === 'ativo' || vozEstado === 'conectando');
-    vozBotao.className = ativa ? 'botao-voz ativa' : 'botao-voz';
+    classe = ativa ? 'botao-voz ativa' : 'botao-voz';
+    if (ativa && vozEstado === 'ativo') {
+      if (vozFase === 'falando') {
+        classe += ' falando';
+      } else if (vozFase === 'ouvindo' || vozFase === 'recebendo') {
+        classe += ' ouvindo';
+      }
+    }
+    vozBotao.className = classe;
     vozBotao.title = ativa ? 'Encerrar conversa de voz' : 'Conversar por voz';
     try {
       vozBotao.setAttribute('aria-label', ativa ? 'Encerrar conversa de voz com a Luna' : 'Iniciar conversa por voz com a Luna');
@@ -665,8 +699,24 @@ h1 { font-size: 26px; margin: 0; }
     }
   }
 
+  function definirFaseVoz(fase) {
+    vozFase = fase;
+    if (vozEstado === 'ativo') {
+      if (fase === 'falando') {
+        definirAtividade('Luna está respondendo...');
+      } else if (fase === 'recebendo') {
+        definirAtividade('Ouvindo você...');
+      } else {
+        definirAtividade('Ouvindo — fale com a Luna.');
+      }
+    }
+    atualizarUiVoz();
+    renderizarTranscricaoVoz();
+  }
+
   function renderizarTranscricaoVoz() {
     var linhas = [];
+    var estadoVoz;
     var i;
     if (!vozTranscricao) {
       return;
@@ -682,6 +732,10 @@ h1 { font-size: 26px; margin: 0; }
     }
     if (linhas.length === 0) {
       linhas.push('Fale com a Luna pelo microfone. Toque no microfone ou em "Encerrar conversa de voz" para terminar.');
+    }
+    estadoVoz = textoEstadoVoz();
+    if (estadoVoz !== '') {
+      linhas.push(estadoVoz);
     }
     vozTranscricao.textContent = linhas.join('\n');
   }
@@ -723,6 +777,16 @@ h1 { font-size: 26px; margin: 0; }
     }
   }
 
+  function podeEnviarAudioVoz() {
+    if (!vozPronto || !vozWs || vozWs.readyState !== 1 || vozEstado !== 'ativo') {
+      return false;
+    }
+    if (!vozEcoCancelado && vozFase === 'falando') {
+      return false;
+    }
+    return true;
+  }
+
   function flushAudioMicrofoneVoz() {
     var total;
     var bytes;
@@ -734,7 +798,7 @@ h1 { font-size: 26px; margin: 0; }
     if (vozAmostrasPendentes.length === 0) {
       return;
     }
-    if (!vozPronto || !vozWs || vozWs.readyState !== 1) {
+    if (!podeEnviarAudioVoz()) {
       vozAmostrasPendentes = [];
       return;
     }
@@ -824,6 +888,11 @@ h1 { font-size: 26px; margin: 0; }
   function pararReproducaoVoz() {
     var fontes = vozFontesAudio;
     var i;
+    if (vozTimerOuvindo) {
+      clearTimeout(vozTimerOuvindo);
+      vozTimerOuvindo = null;
+    }
+    vozTurnoCompleto = false;
     vozFontesAudio = [];
     vozProximaReproducao = 0;
     for (i = 0; i < fontes.length; i += 1) {
@@ -901,8 +970,44 @@ h1 { font-size: 26px; margin: 0; }
       vozFontesAudio.push(fonte);
       fonte.onended = function () {
         removerFonteAudioVoz(fonte);
+        verificarFimDeFalaVoz();
       };
     } catch (erroAudio) {}
+  }
+
+  function iniciarFalaLunaVoz() {
+    if (vozFase === 'falando') {
+      return;
+    }
+    if (!vozEcoCancelado) {
+      // Sem cancelamento de eco confirmado, envia o ultimo trecho real da
+      // pessoa e pausa o microfone enquanto a Luna fala para ela nao responder
+      // a propria voz no alto-falante.
+      flushAudioMicrofoneVoz();
+      vozAmostrasPendentes = [];
+    }
+    vozTurnoCompleto = false;
+    definirFaseVoz('falando');
+  }
+
+  function verificarFimDeFalaVoz() {
+    if (vozEstado !== 'ativo' || vozFase !== 'falando' || !vozTurnoCompleto) {
+      return;
+    }
+    if (vozFontesAudio.length > 0 || vozTimerOuvindo) {
+      return;
+    }
+    vozTimerOuvindo = setTimeout(function () {
+      vozTimerOuvindo = null;
+      if (vozEstado !== 'ativo' || vozFase !== 'falando' || !vozTurnoCompleto) {
+        return;
+      }
+      if (vozFontesAudio.length > 0) {
+        return;
+      }
+      vozTurnoCompleto = false;
+      definirFaseVoz('ouvindo');
+    }, 180);
   }
 
   function limparRecursosVoz() {
@@ -913,6 +1018,12 @@ h1 { font-size: 26px; margin: 0; }
       clearTimeout(vozTimerReconexao);
       vozTimerReconexao = null;
     }
+    if (vozTimerOuvindo) {
+      clearTimeout(vozTimerOuvindo);
+      vozTimerOuvindo = null;
+    }
+    vozTurnoCompleto = false;
+    vozEcoCancelado = false;
     if (vozContexto && vozContexto.state === 'suspended' && vozContexto.resume) {
       try {
         vozContexto.resume();
@@ -984,6 +1095,7 @@ h1 { font-size: 26px; margin: 0; }
     vozGeracao += 1;
     limparRecursosVoz();
     vozEstado = 'inativo';
+    vozFase = 'inativo';
     vozTentativasReconexao = 0;
     vozHandle = '';
     vozTextoVoce = '';
@@ -1042,6 +1154,46 @@ h1 { font-size: 26px; margin: 0; }
     }
   }
 
+  function verificarCancelamentoEcoVoz() {
+    var cancelado = false;
+    var faixas;
+    var faixa;
+    var config;
+    vozEcoCancelado = false;
+    if (!vozFluxo) {
+      return;
+    }
+    try {
+      faixas = vozFluxo.getAudioTracks ? vozFluxo.getAudioTracks() : [];
+      faixa = faixas && faixas.length > 0 ? faixas[0] : null;
+      if (faixa && typeof faixa.getSettings === 'function') {
+        config = faixa.getSettings();
+        if (config && config.echoCancellation === true) {
+          cancelado = true;
+        }
+      }
+    } catch (ignorado) {}
+    vozEcoCancelado = cancelado;
+  }
+
+  function monitorarMicrofoneVoz(fluxo, geracao) {
+    var faixas;
+    var faixa;
+    try {
+      faixas = fluxo && fluxo.getAudioTracks ? fluxo.getAudioTracks() : [];
+      faixa = faixas && faixas.length > 0 ? faixas[0] : null;
+      if (!faixa) {
+        return;
+      }
+      faixa.onended = function () {
+        if (geracao !== vozGeracao || vozEstado === 'inativo') {
+          return;
+        }
+        falhaVoz('O microfone foi desligado. Toque no microfone para tentar novamente. O chat por texto continua funcionando.', geracao);
+      };
+    } catch (ignorado) {}
+  }
+
   function iniciarCapturaVoz(geracao) {
     var processador;
     var ganho;
@@ -1057,7 +1209,7 @@ h1 { font-size: 26px; margin: 0; }
       ganho = vozContexto.createGain();
       ganho.gain.value = 0;
       processador.onaudioprocess = function (evento) {
-        if (geracao !== vozGeracao || !vozPronto || !vozWs || vozWs.readyState !== 1) {
+        if (geracao !== vozGeracao || !podeEnviarAudioVoz()) {
           return;
         }
         try {
@@ -1123,12 +1275,14 @@ h1 { font-size: 26px; margin: 0; }
       if (msg.type === 'ready') {
         vozPronto = true;
         vozTentativasReconexao = 0;
-        iniciarCapturaVoz(geracao);
         vozEstado = 'ativo';
-        atualizarUiVoz();
-        renderizarTranscricaoVoz();
+        vozTurnoCompleto = false;
+        iniciarCapturaVoz(geracao);
+        if (vozEstado !== 'ativo' || geracao !== vozGeracao) {
+          return;
+        }
+        definirFaseVoz('ouvindo');
         definirStatus('');
-        definirAtividade('Modo de voz ativo — fale com a Luna.');
         if (vozContexto && vozContexto.state === 'suspended' && vozContexto.resume) {
           try {
             vozContexto.resume();
@@ -1137,25 +1291,42 @@ h1 { font-size: 26px; margin: 0; }
       } else if (msg.type === 'reconnecting') {
         vozPronto = false;
         pararReproducaoVoz();
+        vozFase = 'ouvindo';
         definirAtividade('Reconectando a voz...');
+        atualizarUiVoz();
+        renderizarTranscricaoVoz();
       } else if (msg.type === 'audio') {
-        if (typeof msg.data === 'string') {
+        if (typeof msg.data === 'string' && msg.data !== '') {
+          iniciarFalaLunaVoz();
           tocarAudioVoz(msg.data);
         }
       } else if (msg.type === 'input_transcript') {
-        if (typeof msg.text === 'string') {
+        if (typeof msg.text === 'string' && msg.text !== '') {
           vozTextoVoce += msg.text;
-          renderizarTranscricaoVoz();
+          if (vozFase === 'ouvindo' || vozFase === 'recebendo') {
+            definirFaseVoz('recebendo');
+          } else {
+            renderizarTranscricaoVoz();
+          }
         }
       } else if (msg.type === 'output_transcript') {
-        if (typeof msg.text === 'string') {
+        if (typeof msg.text === 'string' && msg.text !== '') {
+          iniciarFalaLunaVoz();
           vozTextoLuna += msg.text;
           renderizarTranscricaoVoz();
         }
       } else if (msg.type === 'interrupted') {
         pararReproducaoVoz();
+        vozTextoLuna = '';
+        definirFaseVoz('ouvindo');
       } else if (msg.type === 'turn_complete') {
         concluirTurnoTranscricaoVoz();
+        if (vozFase === 'falando') {
+          vozTurnoCompleto = true;
+          verificarFimDeFalaVoz();
+        } else if (vozFase === 'recebendo') {
+          definirFaseVoz('ouvindo');
+        }
       } else if (msg.type === 'resumption') {
         if (msg.resumable && typeof msg.handle === 'string' && msg.handle !== '') {
           vozHandle = msg.handle;
@@ -1185,7 +1356,10 @@ h1 { font-size: 26px; margin: 0; }
         vozTentativasReconexao += 1;
         vozAmostrasPendentes = [];
         pararReproducaoVoz();
+        vozFase = 'ouvindo';
         definirAtividade('Conexão de voz caiu. Reconectando...');
+        atualizarUiVoz();
+        renderizarTranscricaoVoz();
         vozTimerReconexao = setTimeout(function () {
           vozTimerReconexao = null;
           if (geracao !== vozGeracao || vozEstado === 'inativo') {
@@ -1213,7 +1387,14 @@ h1 { font-size: 26px; margin: 0; }
     vozGeracao += 1;
     geracao = vozGeracao;
     vozEstado = 'conectando';
+    vozFase = 'conectando';
     vozPronto = false;
+    vozEcoCancelado = false;
+    vozTurnoCompleto = false;
+    if (vozTimerOuvindo) {
+      clearTimeout(vozTimerOuvindo);
+      vozTimerOuvindo = null;
+    }
     vozTentativasReconexao = 0;
     vozHandle = '';
     vozTextoVoce = '';
@@ -1248,6 +1429,8 @@ h1 { font-size: 26px; margin: 0; }
         return;
       }
       vozFluxo = fluxo;
+      verificarCancelamentoEcoVoz();
+      monitorarMicrofoneVoz(fluxo, geracao);
       abrirConexaoVoz(false, geracao);
     }, function (falha) {
       var nome = falha && falha.name ? String(falha.name) : '';

@@ -13,6 +13,9 @@ static const UInt32 kLunaVoiceOutputBufferBytes = 2400;  // 50 ms PCM 24 kHz mon
 static const NSUInteger kLunaVoiceOutputBufferCount = 4;
 static const NSUInteger kLunaVoiceMaxReconnects = 2;
 static const NSUInteger kLunaVoiceMaxPendingBytes = 48000; // ~1 s de audio pendente
+// Jitter buffer (pre-buffer): acumula ~200 ms (4 chunks) antes de ligar o
+// AudioQueue, para o hardware lento do iPad 1 nao engolir o inicio da 1a frase.
+static const NSUInteger kLunaVoicePrebufferBytes = kLunaVoiceOutputBufferBytes * 4;
 static const NSTimeInterval kLunaVoiceConnectTimeout = 15.0;
 
 // Formato PCM unico usado pela captura (16 kHz) e pela reproducao (24 kHz):
@@ -217,6 +220,7 @@ static void LunaVoiceLogStep(NSString *step) {
 @property (nonatomic, assign) BOOL suppressInput;
 @property (nonatomic, assign) BOOL turnCompletePending;
 @property (nonatomic, assign) NSUInteger responseCount;
+@property (nonatomic, assign) BOOL playbackStarted;
 
 - (void)ensureOutputQueueRunning;
 - (void)handleInputBuffer:(AudioQueueBufferRef)buffer queue:(AudioQueueRef)queue;
@@ -800,9 +804,6 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (_outputQueue == NULL || _pendingOutput == nil) {
         return;
     }
-    // Re-start defensivo antes de enfileirar: garante que a 2a+ resposta toque
-    // mesmo se a fila tera parado apos a fala anterior.
-    [self ensureOutputQueueRunning];
     [_pendingOutput appendData:pcm];
     // Limita atraso maximo em cerca de 1 segundo de audio pendente.
     if ([_pendingOutput length] > kLunaVoiceMaxPendingBytes) {
@@ -810,7 +811,16 @@ static void LunaVoiceOutputCallback(void *inUserData,
         excess -= excess % 2;
         [_pendingOutput replaceBytesInRange:NSMakeRange(0, excess) withBytes:NULL length:0];
     }
-    [self pumpOutputForce:NO];
+    // Jitter buffer: so liga a fila e comeca a tocar ao alto-falante depois de
+    // acumular ~200 ms de som, para o hardware lento nao engolir o comeco da
+    // primeira frase enquanto o AudioQueue inicializa.
+    if (!self.playbackStarted && [_pendingOutput length] >= kLunaVoicePrebufferBytes) {
+        self.playbackStarted = YES;
+        LunaVoiceLogStep(@"play: pre-buffer cheio (~200ms), iniciando reproducao no AudioQueue");
+    }
+    if (self.playbackStarted) {
+        [self pumpOutputForce:NO];
+    }
 }
 
 - (void)handleOutputBuffer:(AudioQueueBufferRef)buffer queue:(AudioQueueRef)queue {
@@ -834,11 +844,13 @@ static void LunaVoiceOutputCallback(void *inUserData,
         return;
     }
     self.responseCount += 1;
+    self.playbackStarted = NO;
     LunaVoiceLogStep([NSString stringWithFormat:@"play: resposta #%lu - microfone mudo, audio da Luna chegando", (unsigned long)self.responseCount]);
     // No iOS 7 o AudioQueue de saida fica "travado em running" apos a 1a fala e
-    // nao reproduz as seguintes. Em vez de reutilizar a instancia parada,
-    // destrói (liberando os 256 MB) e recria uma fila limpa a cada resposta.
-    if (self.responseCount > 1) {
+    // nao reproduz as seguintes. A fila e recriada UMA vez por turno (no inicio
+    // da resposta) e NUNCA no meio da fala: so destrói quando a reproducao
+    // anterior ja terminou (fila drenada), para nao cortar buffers tocando.
+    if (self.responseCount > 1 && [self isPlaybackDrained]) {
         LunaVoiceLogStep([NSString stringWithFormat:@"play: recriando AudioQueue de saida para resposta #%lu", (unsigned long)self.responseCount]);
         [self disposeOutputQueue];
         NSString *error = nil;

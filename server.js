@@ -1472,6 +1472,42 @@ app.get('/ping', function pingLeve(req, res) {
   res.json({ ok: true });
 });
 
+// Diagnostico do app nativo: o iPad envia cada etapa da conversa de voz via
+// POST /debug-log. Grava no console e mantem um historico em memoria para
+// leitura posterior via GET /debug-log.
+const LOG_DEPURA = [];
+const LOG_DEPURA_MAX = 300;
+
+function registrarLogDepuracao(req, texto) {
+  const ip = (req && req.ip) ? String(req.ip) : 'desconhecido';
+  let msg = texto;
+  if (msg !== null && msg !== undefined && typeof msg === 'object') {
+    try { msg = JSON.stringify(msg); } catch (erro) { msg = '[objeto]'; }
+  }
+  const entrada = { t: Date.now(), ip: ip, msg: String(msg != null ? msg : '').slice(0, 500) };
+  LOG_DEPURA.push(entrada);
+  if (LOG_DEPURA.length > LOG_DEPURA_MAX) {
+    LOG_DEPURA.splice(0, LOG_DEPURA.length - LOG_DEPURA_MAX);
+  }
+  console.log('[debug-log] ' + entrada.ip + ' ' + entrada.msg);
+  return entrada;
+}
+
+app.post('/debug-log', function receberLogDepuracao(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  const corpo = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+  let texto = corpo.mensagem;
+  if (texto === undefined || texto === null) texto = corpo.step;
+  if (texto === undefined || texto === null) texto = corpo;
+  registrarLogDepuracao(req, texto);
+  res.json({ ok: true });
+});
+
+app.get('/debug-log', function obterLogsDepuracao(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true, total: LOG_DEPURA.length, logs: LOG_DEPURA.slice() });
+});
+
 app.get('/favicon.ico', function semFavicon(req, res) {
   res.status(204).end();
 });

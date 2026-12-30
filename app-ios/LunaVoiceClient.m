@@ -95,9 +95,55 @@ static NSData *LunaVoiceBase64Decode(NSString *string) {
     return output;
 }
 
-// Log de diagnostico passo a passo gravado em Documents/luna-voice-log.txt,
-// para identificar exatamente em que etapa o app para caso feche no iPad 1.
+// Endpoint /debug-log no servidor, definido ao iniciar a conversa de voz.
+static NSString *gLunaVoiceDebugURL = nil;
+
+static void LunaVoiceSetDebugEndpoint(NSString *baseURL) {
+    NSString *base = baseURL;
+    while ([base hasSuffix:@"/"]) {
+        base = [base substringToIndex:[base length] - 1];
+    }
+    gLunaVoiceDebugURL = [base stringByAppendingPathComponent:@"/debug-log"];
+}
+
+// Envia a etapa para o servidor (POST /debug-log). Na main thread usa envio
+// assincrono para nao congelar a UI; em outras threads (voz) usa sincrono para
+// garantir que a etapa chegue antes da acao seguinte.
+static void LunaVoiceSendDebugStep(NSString *step) {
+    @try {
+        if (gLunaVoiceDebugURL == nil) {
+            return;
+        }
+        NSURL *url = [NSURL URLWithString:gLunaVoiceDebugURL];
+        if (url == nil) {
+            return;
+        }
+        NSData *body = [NSJSONSerialization dataWithJSONObject:[NSDictionary dictionaryWithObject:(step != nil ? step : @"") forKey:@"mensagem"] options:0 error:NULL];
+        if (body == nil) {
+            return;
+        }
+        NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+        request.HTTPMethod = @"POST";
+        request.timeoutInterval = 2.5;
+        [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
+        request.HTTPBody = body;
+        if ([NSThread isMainThread]) {
+            [NSURLConnection sendAsynchronousRequest:request queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
+            }];
+        } else {
+            NSHTTPURLResponse *response = nil;
+            NSError *error = nil;
+            [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
+        }
+    } @catch (NSException *exception) {
+    }
+}
+
+// Log de diagnostico passo a passo: grava em Documents/luna-voice-log.txt e
+// envia cada etapa ao servidor via POST /debug-log, para identificar exatamente
+// em que etapa o app para caso feche no iPad 1.
 static void LunaVoiceLogStep(NSString *step) {
+    LunaVoiceSendDebugStep(step);
     @try {
         NSArray *dirs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
         if ([dirs count] == 0) {
@@ -305,6 +351,7 @@ static void LunaVoiceOutputCallback(void *inUserData,
 #pragma mark - API publica
 
 - (void)startWithBaseURL:(NSString *)baseURL {
+    LunaVoiceSetDebugEndpoint(baseURL);
     LunaVoiceLogStep([NSString stringWithFormat:@"startWithBaseURL: iOS %@ modelo=%@", [[UIDevice currentDevice] systemVersion], baseURL]);
     if (!self.stopped) {
         return;

@@ -4,11 +4,15 @@
 #import <AudioToolbox/AudioToolbox.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 
-static const UInt32 kLunaVoiceInputBufferBytes = 3200;   // 100 ms PCM 16 kHz mono int16
-static const UInt32 kLunaVoiceOutputBufferBytes = 4800;  // 100 ms PCM 24 kHz mono int16
+// Buffers menores para reduzir latencia e pico de memoria no iPad 1.
+static const UInt32 kLunaVoiceInputBufferBytes = 1600;   // 50 ms PCM 16 kHz mono int16
+static const UInt32 kLunaVoiceOutputBufferBytes = 2400;  // 50 ms PCM 24 kHz mono int16
 static const NSUInteger kLunaVoiceOutputBufferCount = 4;
 static const NSUInteger kLunaVoiceMaxReconnects = 2;
+static const NSUInteger kLunaVoiceMaxPendingBytes = 48000; // ~1 s de audio pendente
+static const NSTimeInterval kLunaVoiceConnectTimeout = 15.0;
 
 static NSString *LunaVoiceBase64Encode(NSData *data) {
     if (data == nil || [data length] == 0) {
@@ -98,6 +102,13 @@ static NSData *LunaVoiceBase64Decode(NSString *string) {
     BOOL _outputBufferBusy[kLunaVoiceOutputBufferCount];
     NSMutableData *_pendingOutput;
     BOOL _audioSessionActive;
+
+    // Thread dedicada: sessao de audio, AudioQueue e WebSocket rodam aqui,
+    // nunca na main thread. A UI so e atualizada via dispatch para a main.
+    NSThread *_voiceThread;
+    CFRunLoopRef _voiceRunLoop;
+    BOOL _voiceThreadStarted;
+    dispatch_once_t _voiceThreadOnce;
 }
 
 @property (nonatomic, strong) LunaVoiceSocket *socket;
@@ -110,6 +121,7 @@ static NSData *LunaVoiceBase64Decode(NSString *string) {
 @property (nonatomic, strong) NSTimer *reconnectTimer;
 @property (nonatomic, strong) NSTimer *playbackDrainTimer;
 @property (nonatomic, strong) NSTimer *inputGuardTimer;
+@property (nonatomic, strong) NSTimer *connectTimeoutTimer;
 @property (nonatomic, assign) BOOL speaking;
 @property (nonatomic, assign) BOOL suppressInput;
 @property (nonatomic, assign) BOOL turnCompletePending;
@@ -122,6 +134,16 @@ static NSData *LunaVoiceBase64Decode(NSString *string) {
 - (void)checkPlaybackDrain;
 - (void)playbackDrainTimerFired:(NSTimer *)timer;
 - (void)inputGuardTimerFired:(NSTimer *)timer;
+- (void)connectTimeoutFired:(NSTimer *)timer;
+
+- (void)ensureVoiceThread;
+- (void)voiceThreadMain;
+- (void)performOnVoiceThread:(dispatch_block_t)block;
+- (BOOL)hasVoiceThread;
+- (void)shutdownVoiceThread;
+- (void)onMain:(dispatch_block_t)block;
+- (void)cleanupNow;
+- (void)beginConnection;
 
 @end
 
@@ -160,6 +182,9 @@ static void LunaVoiceOutputCallback(void *inUserData,
         _speaking = NO;
         _suppressInput = NO;
         _turnCompletePending = NO;
+        _voiceThread = nil;
+        _voiceRunLoop = NULL;
+        _voiceThreadStarted = NO;
     }
     return self;
 }
@@ -169,21 +194,82 @@ static void LunaVoiceOutputCallback(void *inUserData,
 }
 
 - (void)dealloc {
-    [self invalidateTimers];
-    [self cleanupAudio];
-    LunaVoiceSocket *oldSocket = self.socket;
-    self.socket = nil;
-    oldSocket.delegate = nil;
-    [oldSocket close];
+    // Garantia final: se a thread de voz ainda existir, parada aqui (chamada C,
+    // segura fora da run loop). A limpeza completa acontece em stop/finish.
+    if (_voiceRunLoop != NULL) {
+        CFRunLoopStop(_voiceRunLoop);
+    }
 }
 
-- (void)invalidateTimers {
-    [self.reconnectTimer invalidate];
-    self.reconnectTimer = nil;
-    [self.playbackDrainTimer invalidate];
-    self.playbackDrainTimer = nil;
-    [self.inputGuardTimer invalidate];
-    self.inputGuardTimer = nil;
+#pragma mark - Threading
+
+- (void)onMain:(dispatch_block_t)block {
+    if (block == nil) {
+        return;
+    }
+    if ([NSThread isMainThread]) {
+        block();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), block);
+    }
+}
+
+- (void)ensureVoiceThread {
+    dispatch_once(&_voiceThreadOnce, ^{
+        _voiceThreadStarted = YES;
+        _voiceThread = [[NSThread alloc] initWithTarget:self selector:@selector(voiceThreadMain) object:nil];
+        [_voiceThread setName:@"luna-voice"];
+        [_voiceThread start];
+    });
+}
+
+- (void)voiceThreadMain {
+    _voiceRunLoop = CFRunLoopGetCurrent();
+    CFRunLoopRun();
+}
+
+- (BOOL)hasVoiceThread {
+    return _voiceThreadStarted && _voiceRunLoop != NULL;
+}
+
+- (void)performOnVoiceThread:(dispatch_block_t)block {
+    if (block == nil) {
+        return;
+    }
+    if ([NSThread isMainThread] == NO && [NSThread currentThread] == _voiceThread) {
+        block();
+        return;
+    }
+    [self ensureVoiceThread];
+    int spins = 0;
+    while (_voiceRunLoop == NULL && spins < 200) {
+        usleep(1000);
+        spins += 1;
+    }
+    if (_voiceRunLoop == NULL) {
+        block();
+        return;
+    }
+    CFRunLoopPerformBlock(_voiceRunLoop, kCFRunLoopCommonModes, block);
+    CFRunLoopWakeUp(_voiceRunLoop);
+}
+
+- (void)shutdownVoiceThread {
+    if (_voiceRunLoop != NULL) {
+        CFRunLoopStop(_voiceRunLoop);
+    }
+}
+
+- (void)cleanupNow {
+    [self invalidateTimers];
+    LunaVoiceSocket *socket = self.socket;
+    self.socket = nil;
+    if (socket != nil) {
+        [socket sendJSONObject:[NSDictionary dictionaryWithObject:@"stop" forKey:@"type"]];
+        socket.delegate = nil;
+        [socket close];
+    }
+    [self cleanupAudio];
 }
 
 #pragma mark - API publica
@@ -204,7 +290,6 @@ static void LunaVoiceOutputCallback(void *inUserData,
     self.speaking = NO;
     self.suppressInput = NO;
     self.turnCompletePending = NO;
-    [self invalidateTimers];
     self.resumeHandle = @"";
     self.reconnectAttempts = 0;
     [self notifyStatus:@"Conectando ao modo de voz..."];
@@ -219,7 +304,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
             [strongSelf finishWithMessage:@"Permissão de microfone negada. Ative o microfone em Ajustes e tente novamente. O chat por texto continua funcionando."];
             return;
         }
-        [strongSelf openSocket];
+        // Toda a inicializacao (sessao de audio, microfone, WebSocket) roda
+        // em segundo plano; a interface nunca e bloqueada.
+        [strongSelf performOnVoiceThread:^{
+            [strongSelf beginConnection];
+        }];
     }];
 }
 
@@ -233,15 +322,22 @@ static void LunaVoiceOutputCallback(void *inUserData,
     self.speaking = NO;
     self.suppressInput = NO;
     self.turnCompletePending = NO;
-    [self invalidateTimers];
-    LunaVoiceSocket *socket = self.socket;
-    self.socket = nil;
-    if (socket != nil) {
-        [socket sendJSONObject:[NSDictionary dictionaryWithObject:@"stop" forKey:@"type"]];
-        socket.delegate = nil;
-        [socket close];
+    if ([self hasVoiceThread]) {
+        [self performOnVoiceThread:^{
+            [self cleanupNow];
+            [self shutdownVoiceThread];
+        }];
+    } else {
+        [self cleanupNow];
     }
-    [self cleanupAudio];
+}
+
+- (void)beginConnection {
+    if (self.stopped) {
+        return;
+    }
+    self.connecting = YES;
+    [self openSocket];
 }
 
 #pragma mark - Permissao e sessao de audio
@@ -331,10 +427,12 @@ static void LunaVoiceOutputCallback(void *inUserData,
     format.mChannelsPerFrame = 1;
     format.mBitsPerChannel = 16;
 
+    // O AudioQueue roda na run loop da thread de voz, nunca na main.
+    CFRunLoopRef runLoop = _voiceRunLoop != NULL ? _voiceRunLoop : CFRunLoopGetMain();
     OSStatus status = AudioQueueNewInput(&format,
                                          LunaVoiceInputCallback,
                                          (__bridge void *)self,
-                                         CFRunLoopGetMain(),
+                                         runLoop,
                                          kCFRunLoopCommonModes,
                                          0,
                                          &_inputQueue);
@@ -423,10 +521,11 @@ static void LunaVoiceOutputCallback(void *inUserData,
     format.mChannelsPerFrame = 1;
     format.mBitsPerChannel = 16;
 
+    CFRunLoopRef runLoop = _voiceRunLoop != NULL ? _voiceRunLoop : CFRunLoopGetMain();
     OSStatus status = AudioQueueNewOutput(&format,
                                           LunaVoiceOutputCallback,
                                           (__bridge void *)self,
-                                          CFRunLoopGetMain(),
+                                          runLoop,
                                           kCFRunLoopCommonModes,
                                           0,
                                           &_outputQueue);
@@ -556,9 +655,9 @@ static void LunaVoiceOutputCallback(void *inUserData,
         return;
     }
     [_pendingOutput appendData:pcm];
-    // Limita atraso maximo em cerca de 2 segundos de audio pendente.
-    if ([_pendingOutput length] > 96000) {
-        NSUInteger excess = [_pendingOutput length] - 96000;
+    // Limita atraso maximo em cerca de 1 segundo de audio pendente.
+    if ([_pendingOutput length] > kLunaVoiceMaxPendingBytes) {
+        NSUInteger excess = [_pendingOutput length] - kLunaVoiceMaxPendingBytes;
         excess -= excess % 2;
         [_pendingOutput replaceBytesInRange:NSMakeRange(0, excess) withBytes:NULL length:0];
     }
@@ -612,7 +711,7 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (self.stopped || !self.speaking || !self.turnCompletePending) {
         return;
     }
-    // Reforca o envio do ultimo trecho parcial (< 100 ms) sempre que um buffer
+    // Reforca o envio do ultimo trecho parcial (< 50 ms) sempre que um buffer
     // fica livre; sem isso, um resto pendente poderia nunca ser reproduzido e o
     // estado de escuta nao voltaria sozinho.
     [self pumpOutputForce:YES];
@@ -650,7 +749,16 @@ static void LunaVoiceOutputCallback(void *inUserData,
         return;
     }
     self.suppressInput = NO;
-    [self.delegate voiceClientDidCompleteTurn:self];
+    LunaVoiceClient *self0 = self;
+    [self onMain:^{
+        if (self0.stopped) {
+            return;
+        }
+        id<LunaVoiceClientDelegate> delegate = self0.delegate;
+        if (delegate != nil && [delegate respondsToSelector:@selector(voiceClientDidCompleteTurn:)]) {
+            [delegate voiceClientDidCompleteTurn:self0];
+        }
+    }];
 }
 
 #pragma mark - Conexao WebSocket
@@ -694,7 +802,22 @@ static void LunaVoiceOutputCallback(void *inUserData,
     socket.delegate = self;
     self.socket = socket;
     self.connecting = YES;
+    // Timeout leve: se o servidor nao responder, encerra sem travar a UI.
+    [self.connectTimeoutTimer invalidate];
+    self.connectTimeoutTimer = [NSTimer scheduledTimerWithTimeInterval:kLunaVoiceConnectTimeout
+                                                                target:self
+                                                              selector:@selector(connectTimeoutFired:)
+                                                              userInfo:nil
+                                                               repeats:NO];
     [socket connect];
+}
+
+- (void)connectTimeoutFired:(NSTimer *)timer {
+    self.connectTimeoutTimer = nil;
+    if (self.stopped || self.ready) {
+        return;
+    }
+    [self finishWithMessage:@"A conexão de voz demorou para responder. Toque no microfone para tentar novamente."];
 }
 
 - (void)startAudioSessionAfterReady {
@@ -735,6 +858,8 @@ static void LunaVoiceOutputCallback(void *inUserData,
     NSString *type = (NSString *)typeValue;
 
     if ([type isEqualToString:@"ready"]) {
+        [self.connectTimeoutTimer invalidate];
+        self.connectTimeoutTimer = nil;
         self.connecting = NO;
         self.reconnectAttempts = 0;
         self.speaking = NO;
@@ -748,7 +873,16 @@ static void LunaVoiceOutputCallback(void *inUserData,
                 return;
             }
         }
-        [self.delegate voiceClientDidBecomeReady:self];
+        LunaVoiceClient *self0 = self;
+        [self onMain:^{
+            if (self0.stopped) {
+                return;
+            }
+            id<LunaVoiceClientDelegate> delegate = self0.delegate;
+            if (delegate != nil && [delegate respondsToSelector:@selector(voiceClientDidBecomeReady:)]) {
+                [delegate voiceClientDidBecomeReady:self0];
+            }
+        }];
     } else if ([type isEqualToString:@"reconnecting"]) {
         self.ready = NO;
         self.speaking = NO;
@@ -773,13 +907,33 @@ static void LunaVoiceOutputCallback(void *inUserData,
             if (!self.speaking) {
                 [self notifyStatus:@"Ouvindo você..."];
             }
-            [self.delegate voiceClient:self didReceiveInputTranscript:(NSString *)textValue];
+            NSString *text = (NSString *)textValue;
+            LunaVoiceClient *self0 = self;
+            [self onMain:^{
+                if (self0.stopped) {
+                    return;
+                }
+                id<LunaVoiceClientDelegate> delegate = self0.delegate;
+                if (delegate != nil && [delegate respondsToSelector:@selector(voiceClient:didReceiveInputTranscript:)]) {
+                    [delegate voiceClient:self0 didReceiveInputTranscript:text];
+                }
+            }];
         }
     } else if ([type isEqualToString:@"output_transcript"]) {
         id textValue = [message objectForKey:@"text"];
         if ([textValue isKindOfClass:[NSString class]] && [(NSString *)textValue length] > 0) {
             [self beginSpeakingIfNeeded];
-            [self.delegate voiceClient:self didReceiveOutputTranscript:(NSString *)textValue];
+            NSString *text = (NSString *)textValue;
+            LunaVoiceClient *self0 = self;
+            [self onMain:^{
+                if (self0.stopped) {
+                    return;
+                }
+                id<LunaVoiceClientDelegate> delegate = self0.delegate;
+                if (delegate != nil && [delegate respondsToSelector:@selector(voiceClient:didReceiveOutputTranscript:)]) {
+                    [delegate voiceClient:self0 didReceiveOutputTranscript:text];
+                }
+            }];
         }
     } else if ([type isEqualToString:@"interrupted"]) {
         [self invalidateTimers];
@@ -787,14 +941,32 @@ static void LunaVoiceOutputCallback(void *inUserData,
         self.suppressInput = NO;
         self.turnCompletePending = NO;
         [self stopPlayback];
-        [self.delegate voiceClientDidInterrupt:self];
+        LunaVoiceClient *self0 = self;
+        [self onMain:^{
+            if (self0.stopped) {
+                return;
+            }
+            id<LunaVoiceClientDelegate> delegate = self0.delegate;
+            if (delegate != nil && [delegate respondsToSelector:@selector(voiceClientDidInterrupt:)]) {
+                [delegate voiceClientDidInterrupt:self0];
+            }
+        }];
     } else if ([type isEqualToString:@"turn_complete"]) {
         [self pumpOutputForce:YES];
         if (self.speaking) {
             self.turnCompletePending = YES;
             [self checkPlaybackDrain];
         } else {
-            [self.delegate voiceClientDidCompleteTurn:self];
+            LunaVoiceClient *self0 = self;
+            [self onMain:^{
+                if (self0.stopped) {
+                    return;
+                }
+                id<LunaVoiceClientDelegate> delegate = self0.delegate;
+                if (delegate != nil && [delegate respondsToSelector:@selector(voiceClientDidCompleteTurn:)]) {
+                    [delegate voiceClientDidCompleteTurn:self0];
+                }
+            }];
         }
     } else if ([type isEqualToString:@"resumption"]) {
         id resumableValue = [message objectForKey:@"resumable"];
@@ -865,18 +1037,35 @@ static void LunaVoiceOutputCallback(void *inUserData,
 
 #pragma mark - Notificacoes e encerramento
 
+- (void)invalidateTimers {
+    [self.reconnectTimer invalidate];
+    self.reconnectTimer = nil;
+    [self.playbackDrainTimer invalidate];
+    self.playbackDrainTimer = nil;
+    [self.inputGuardTimer invalidate];
+    self.inputGuardTimer = nil;
+    [self.connectTimeoutTimer invalidate];
+    self.connectTimeoutTimer = nil;
+}
+
 - (void)notifyStatus:(NSString *)status {
-    id<LunaVoiceClientDelegate> delegate = self.delegate;
-    if (delegate != nil && [delegate respondsToSelector:@selector(voiceClient:didChangeStatus:)]) {
-        [delegate voiceClient:self didChangeStatus:status];
-    }
+    NSString *text = status;
+    [self onMain:^{
+        id<LunaVoiceClientDelegate> delegate = self.delegate;
+        if (delegate != nil && [delegate respondsToSelector:@selector(voiceClient:didChangeStatus:)]) {
+            [delegate voiceClient:self didChangeStatus:text];
+        }
+    }];
 }
 
 - (void)notifyStopWithMessage:(NSString *)message {
-    id<LunaVoiceClientDelegate> delegate = self.delegate;
-    if (delegate != nil && [delegate respondsToSelector:@selector(voiceClient:didStopWithMessage:)]) {
-        [delegate voiceClient:self didStopWithMessage:message];
-    }
+    NSString *text = message;
+    [self onMain:^{
+        id<LunaVoiceClientDelegate> delegate = self.delegate;
+        if (delegate != nil && [delegate respondsToSelector:@selector(voiceClient:didStopWithMessage:)]) {
+            [delegate voiceClient:self didStopWithMessage:text];
+        }
+    }];
 }
 
 - (void)finishWithMessage:(NSString *)message {
@@ -889,16 +1078,18 @@ static void LunaVoiceOutputCallback(void *inUserData,
     self.speaking = NO;
     self.suppressInput = NO;
     self.turnCompletePending = NO;
-    [self invalidateTimers];
-    LunaVoiceSocket *socket = self.socket;
-    self.socket = nil;
-    if (socket != nil) {
-        [socket sendJSONObject:[NSDictionary dictionaryWithObject:@"stop" forKey:@"type"]];
-        socket.delegate = nil;
-        [socket close];
+    NSString *finalMessage = (message != nil && [message length] > 0)
+        ? message
+        : @"Conversa de voz encerrada.";
+    if ([self hasVoiceThread]) {
+        [self performOnVoiceThread:^{
+            [self cleanupNow];
+            [self shutdownVoiceThread];
+        }];
+    } else {
+        [self cleanupNow];
     }
-    [self cleanupAudio];
-    [self notifyStopWithMessage:(message != nil ? message : @"Conversa de voz encerrada.")];
+    [self notifyStopWithMessage:finalMessage];
 }
 
 @end

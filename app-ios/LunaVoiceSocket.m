@@ -60,6 +60,8 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
 @property (nonatomic, assign) BOOL closed;
 @property (nonatomic, assign) uint8_t fragmentOpcode;
 @property (nonatomic, strong) NSMutableData *fragmentBuffer;
+// Run loop onde os streams foram agendados (thread de voz), nunca a main.
+@property (nonatomic, strong) NSRunLoop *streamsRunLoop;
 
 @end
 
@@ -119,14 +121,18 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
     NSOutputStream *outStream = self.outputStream;
     self.inputStream = nil;
     self.outputStream = nil;
+    NSRunLoop *runLoop = self.streamsRunLoop;
+    if (runLoop == nil) {
+        runLoop = [NSRunLoop mainRunLoop];
+    }
     if (inStream != nil) {
         inStream.delegate = nil;
-        [inStream removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        [inStream removeFromRunLoop:runLoop forMode:NSRunLoopCommonModes];
         [inStream close];
     }
     if (outStream != nil) {
         outStream.delegate = nil;
-        [outStream removeFromRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+        [outStream removeFromRunLoop:runLoop forMode:NSRunLoopCommonModes];
         [outStream close];
     }
     self.inputOpened = NO;
@@ -167,10 +173,14 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
     NSOutputStream *outStream = (__bridge_transfer NSOutputStream *)writeStream;
     self.inputStream = inStream;
     self.outputStream = outStream;
+    // Agenda na run loop da thread de voz (current) para o handshake/TLS nao
+    // rodarem na main thread.
+    NSRunLoop *runLoop = [NSRunLoop currentRunLoop];
+    self.streamsRunLoop = runLoop;
     [inStream setDelegate:self];
     [outStream setDelegate:self];
-    [inStream scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
-    [outStream scheduleInRunLoop:[NSRunLoop mainRunLoop] forMode:NSRunLoopCommonModes];
+    [inStream scheduleInRunLoop:runLoop forMode:NSRunLoopCommonModes];
+    [outStream scheduleInRunLoop:runLoop forMode:NSRunLoopCommonModes];
     [inStream open];
     [outStream open];
 }

@@ -685,6 +685,8 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @property (nonatomic, strong) UIView *voicePanelView;
 @property (nonatomic, strong) UILabel *voiceTranscriptLabel;
 @property (nonatomic, strong) UIButton *voiceEndButton;
+@property (nonatomic, strong) UIActivityIndicatorView *voiceSpinner;
+@property (nonatomic, assign) BOOL voiceReady;
 @property (nonatomic, strong) LunaVoiceClient *voiceClient;
 @property (nonatomic, assign) BOOL voiceActive;
 @property (nonatomic, copy) NSString *voiceStatusText;
@@ -865,6 +867,11 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     self.voiceTranscriptLabel.lineBreakMode = NSLineBreakByTruncatingHead;
     [self.voicePanelView addSubview:self.voiceTranscriptLabel];
 
+    // Indicador leve de carregamento (so na main thread) durante a conexao.
+    self.voiceSpinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
+    self.voiceSpinner.hidesWhenStopped = YES;
+    [self.voicePanelView addSubview:self.voiceSpinner];
+
     self.voiceEndButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.voiceEndButton.backgroundColor = LunaColor(143.0f, 47.0f, 47.0f);
     self.voiceEndButton.layer.cornerRadius = 6.0f;
@@ -1037,11 +1044,17 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                                floorf((voicePanelHeight - endHeight) / 2.0f),
                                                endWidth,
                                                endHeight);
-        CGFloat labelWidth = endX - 10.0f - kLunaSideMargin;
+        CGFloat spinnerSize = 20.0f;
+        self.voiceSpinner.frame = CGRectMake(kLunaSideMargin,
+                                             floorf((voicePanelHeight - spinnerSize) / 2.0f),
+                                             spinnerSize,
+                                             spinnerSize);
+        CGFloat labelX = kLunaSideMargin + spinnerSize + 8.0f;
+        CGFloat labelWidth = endX - 10.0f - labelX;
         if (labelWidth < 60.0f) {
             labelWidth = 60.0f;
         }
-        self.voiceTranscriptLabel.frame = CGRectMake(kLunaSideMargin, 6.0f, labelWidth, voicePanelHeight - 12.0f);
+        self.voiceTranscriptLabel.frame = CGRectMake(labelX, 6.0f, labelWidth, voicePanelHeight - 12.0f);
     }
 
     CGFloat micX = width - kLunaSideMargin - kLunaMicButtonSize;
@@ -1176,8 +1189,20 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     self.voicePanelView.hidden = !active;
     [self refreshVoiceTranscript];
+    [self updateVoiceSpinner];
     [self layoutInterface];
     [self scrollToBottomAnimated:NO];
+}
+
+// Indicador de carregamento leve, sempre atualizado na main thread.
+- (void)updateVoiceSpinner {
+    BOOL show = self.voiceActive && !self.voiceReady;
+    self.voiceSpinner.hidden = !show;
+    if (show) {
+        [self.voiceSpinner startAnimating];
+    } else {
+        [self.voiceSpinner stopAnimating];
+    }
 }
 
 - (void)startVoiceConversation {
@@ -1196,6 +1221,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     [self.view endEditing:YES];
     self.voiceActive = YES;
+    self.voiceReady = NO;
     self.voiceStatusText = @"Conectando ao modo de voz...";
     self.voiceUserText = @"";
     self.voiceLunaText = @"";
@@ -1214,6 +1240,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     client.delegate = nil;
     [client stop];
     self.voiceActive = NO;
+    self.voiceReady = NO;
     self.voiceStatusText = @"";
     self.voiceUserText = @"";
     self.voiceLunaText = @"";
@@ -1239,8 +1266,10 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     if (client != self.voiceClient || !self.voiceActive) {
         return;
     }
+    self.voiceReady = YES;
     self.voiceStatusText = @"Ouvindo — fale com a Luna.";
     [self refreshVoiceTranscript];
+    [self updateVoiceSpinner];
 }
 
 - (void)voiceClient:(LunaVoiceClient *)client didReceiveInputTranscript:(NSString *)text {
@@ -1304,6 +1333,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     client.delegate = nil;
     self.voiceClient = nil;
     self.voiceActive = NO;
+    self.voiceReady = NO;
     self.voiceStatusText = @"";
     self.voiceUserText = @"";
     self.voiceLunaText = @"";

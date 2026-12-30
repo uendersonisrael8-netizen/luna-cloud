@@ -513,7 +513,8 @@ static void LunaVoiceOutputCallback(void *inUserData,
     }
     if (_outputQueue != NULL) {
         UInt32 running = 0;
-        if (AudioQueueIsRunning(_outputQueue, &running) == noErr && running == 0) {
+        UInt32 runningSize = (UInt32)sizeof(running);
+        if (AudioQueueGetProperty(_outputQueue, kAudioQueueProperty_IsRunning, &running, &runningSize) == noErr && running == 0) {
             AudioQueueStart(_outputQueue, NULL);
         }
     }

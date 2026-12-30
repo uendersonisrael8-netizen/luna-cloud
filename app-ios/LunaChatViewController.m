@@ -1,5 +1,6 @@
 #import "LunaChatViewController.h"
 #import <QuartzCore/QuartzCore.h>
+#import <dispatch/dispatch.h>
 #import <math.h>
 
 static NSString * const kLunaServerURLKey = @"LunaServerURL";
@@ -23,6 +24,14 @@ static CGFloat const kLunaBubblePaddingV = 10.0f;
 static CGFloat const kLunaLunaTextOffsetY = 4.0f;
 static CGFloat const kLunaNoticeGutter = 6.0f;
 static CGFloat const kLunaTypingRowHeight = 44.0f;
+
+static NSUInteger const kLunaMaxImageDimension = 512;
+static CGFloat const kLunaImageJPEGQuality = 0.5f;
+static CGFloat const kLunaThumbnailMaxDimension = 150.0f;
+static CGFloat const kLunaAttachButtonSize = 32.0f;
+static CGFloat const kLunaPreviewBarHeight = 56.0f;
+static CGFloat const kLunaPreviewThumbSize = 44.0f;
+static CGFloat const kLunaImageTextGap = 6.0f;
 
 typedef enum {
     LunaMessageRoleLuna = 0,
@@ -113,12 +122,66 @@ static CGSize LunaMessageTextSize(LunaMessageRole role, NSString *text, CGFloat 
     return size;
 }
 
-static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloat width) {
-    CGFloat safeWidth = LunaClampedWidth(width);
-    CGSize size = LunaMessageTextSize(role, text, safeWidth);
-    if (role == LunaMessageRoleUser) {
-        return size.height + (2.0f * kLunaBubblePaddingV) + (2.0f * kLunaRowGutter);
+static CGSize LunaFittedImageSize(UIImage *image, CGFloat maxWidth) {
+    if (image == nil) {
+        return CGSizeZero;
     }
+    CGSize size = image.size;
+    if (size.width <= 0.0f || size.height <= 0.0f) {
+        return CGSizeZero;
+    }
+    if (maxWidth > 0.0f && size.width > maxWidth) {
+        CGFloat scale = maxWidth / size.width;
+        size.width = maxWidth;
+        size.height = floorf(size.height * scale);
+        if (size.height < 1.0f) {
+            size.height = 1.0f;
+        }
+    }
+    return size;
+}
+
+static CGFloat LunaUserContentHeight(NSString *text, UIImage *thumbnail, CGFloat width, CGSize *outTextSize, CGSize *outThumbSize) {
+    CGFloat safeWidth = LunaClampedWidth(width);
+    CGFloat maxBubbleWidth = LunaUserBubbleMaxWidth(safeWidth);
+    CGFloat maxInnerWidth = maxBubbleWidth - (2.0f * kLunaBubblePaddingH);
+    if (maxInnerWidth < 20.0f) {
+        maxInnerWidth = 20.0f;
+    }
+    CGSize textSize = CGSizeZero;
+    if (text != nil && [text length] > 0) {
+        textSize = LunaMessageTextSize(LunaMessageRoleUser, text, safeWidth);
+    }
+    CGSize thumbSize = LunaFittedImageSize(thumbnail, maxInnerWidth);
+    CGFloat height = 0.0f;
+    if (thumbSize.height > 0.0f) {
+        height += thumbSize.height;
+    }
+    if (textSize.height > 0.0f) {
+        if (height > 0.0f) {
+            height += kLunaImageTextGap;
+        }
+        height += textSize.height;
+    }
+    if (outTextSize != NULL) {
+        *outTextSize = textSize;
+    }
+    if (outThumbSize != NULL) {
+        *outThumbSize = thumbSize;
+    }
+    return height;
+}
+
+static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, UIImage *thumbnail, CGFloat width) {
+    CGFloat safeWidth = LunaClampedWidth(width);
+    if (role == LunaMessageRoleUser) {
+        CGFloat contentHeight = LunaUserContentHeight(text, thumbnail, safeWidth, NULL, NULL);
+        if (contentHeight < 20.0f) {
+            contentHeight = 20.0f;
+        }
+        return contentHeight + (2.0f * kLunaBubblePaddingV) + (2.0f * kLunaRowGutter);
+    }
+    CGSize size = LunaMessageTextSize(role, text, safeWidth);
     if (role == LunaMessageRoleLuna) {
         CGFloat contentHeight = size.height + kLunaLunaTextOffsetY;
         if (contentHeight < kLunaAvatarSize) {
@@ -129,30 +192,76 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     return size.height + (2.0f * kLunaNoticeGutter);
 }
 
+static UIImage *LunaResizedImage(UIImage *image, CGFloat maxDimension) {
+    if (image == nil) {
+        return nil;
+    }
+    CGSize size = image.size;
+    if (size.width <= 0.0f || size.height <= 0.0f) {
+        return nil;
+    }
+    CGFloat maxSide = MAX(size.width, size.height);
+    CGFloat scale = 1.0f;
+    if (maxSide > maxDimension) {
+        scale = maxDimension / maxSide;
+    }
+    CGFloat targetWidth = MAX(1.0f, floorf(size.width * scale));
+    CGFloat targetHeight = MAX(1.0f, floorf(size.height * scale));
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(targetWidth, targetHeight), YES, 1.0f);
+    [[UIColor whiteColor] setFill];
+    UIRectFill(CGRectMake(0.0f, 0.0f, targetWidth, targetHeight));
+    [image drawInRect:CGRectMake(0.0f, 0.0f, targetWidth, targetHeight)];
+    UIImage *resized = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return resized;
+}
+
+static NSString *LunaBase64String(NSData *data) {
+    if (data == nil || [data length] == 0) {
+        return nil;
+    }
+    if ([data respondsToSelector:@selector(base64EncodedStringWithOptions:)]) {
+        return [data base64EncodedStringWithOptions:0];
+    }
+    // iPad 1 roda no maximo iOS 5.1.1, anterior ao metodo com options.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return [data base64EncodedString];
+#pragma clang diagnostic pop
+}
+
 #pragma mark - Modelo e celulas
 
 @interface LunaMessage : NSObject
 @property (nonatomic, assign) LunaMessageRole role;
 @property (nonatomic, copy) NSString *text;
+@property (nonatomic, strong) UIImage *thumbnail;
 + (LunaMessage *)messageWithRole:(LunaMessageRole)role text:(NSString *)text;
++ (LunaMessage *)messageWithRole:(LunaMessageRole)role text:(NSString *)text thumbnail:(UIImage *)thumbnail;
 @end
 
 @implementation LunaMessage
 + (LunaMessage *)messageWithRole:(LunaMessageRole)role text:(NSString *)text {
+    return [self messageWithRole:role text:text thumbnail:nil];
+}
++ (LunaMessage *)messageWithRole:(LunaMessageRole)role text:(NSString *)text thumbnail:(UIImage *)thumbnail {
     LunaMessage *message = [[LunaMessage alloc] init];
     message.role = role;
     message.text = text;
+    message.thumbnail = thumbnail;
     return message;
 }
 @end
 
 @interface LunaMessageCell : UITableViewCell {
     UIView *_bubbleView;
+    UIImageView *_imageView;
     UILabel *_messageLabel;
     UIView *_avatarView;
     UILabel *_avatarLabel;
     LunaMessageRole _messageRole;
     NSString *_messageText;
+    UIImage *_messageThumbnail;
 }
 - (void)configureWithMessage:(LunaMessage *)message;
 @end
@@ -164,6 +273,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     UIView *_dotView;
 }
 - (void)startPulsing;
+- (void)setTypingText:(NSString *)text;
 @end
 
 #pragma mark - Celula de mensagem
@@ -182,6 +292,15 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
         _bubbleView.layer.cornerRadius = 16.0f;
         _bubbleView.userInteractionEnabled = NO;
         [self.contentView addSubview:_bubbleView];
+
+        _imageView = [[UIImageView alloc] initWithFrame:CGRectZero];
+        _imageView.backgroundColor = [UIColor clearColor];
+        _imageView.contentMode = UIViewContentModeScaleAspectFill;
+        _imageView.clipsToBounds = YES;
+        _imageView.layer.cornerRadius = 10.0f;
+        _imageView.hidden = YES;
+        _imageView.userInteractionEnabled = NO;
+        [self.contentView addSubview:_imageView];
 
         _messageLabel = [[UILabel alloc] initWithFrame:CGRectZero];
         _messageLabel.backgroundColor = [UIColor clearColor];
@@ -212,23 +331,31 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 - (void)configureWithMessage:(LunaMessage *)message {
     _messageRole = message.role;
     _messageText = [message.text copy];
+    _messageThumbnail = message.thumbnail;
     _messageLabel.font = LunaFontForRole(_messageRole);
     _messageLabel.text = _messageText;
+    _imageView.image = _messageThumbnail;
 
     if (_messageRole == LunaMessageRoleUser) {
         _messageLabel.textColor = LunaTextColor();
         _messageLabel.textAlignment = NSTextAlignmentLeft;
+        _messageLabel.hidden = ([_messageText length] == 0);
         _bubbleView.hidden = NO;
+        _imageView.hidden = (_messageThumbnail == nil);
         _avatarView.hidden = YES;
     } else if (_messageRole == LunaMessageRoleLuna) {
         _messageLabel.textColor = LunaTextColor();
         _messageLabel.textAlignment = NSTextAlignmentLeft;
+        _messageLabel.hidden = NO;
         _bubbleView.hidden = YES;
+        _imageView.hidden = YES;
         _avatarView.hidden = NO;
     } else {
         _messageLabel.textColor = LunaMutedTextColor();
         _messageLabel.textAlignment = NSTextAlignmentCenter;
+        _messageLabel.hidden = NO;
         _bubbleView.hidden = YES;
+        _imageView.hidden = YES;
         _avatarView.hidden = YES;
     }
     [self setNeedsLayout];
@@ -240,26 +367,59 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     if (width <= 0.0f) {
         return;
     }
-    CGSize textSize = LunaMessageTextSize(_messageRole, _messageText, width);
 
     if (_messageRole == LunaMessageRoleUser) {
+        CGSize textSize = CGSizeZero;
+        CGSize thumbSize = CGSizeZero;
+        CGFloat contentHeight = LunaUserContentHeight(_messageText, _messageThumbnail, width, &textSize, &thumbSize);
+        if (contentHeight < 20.0f) {
+            contentHeight = 20.0f;
+        }
         CGFloat maxBubbleWidth = LunaUserBubbleMaxWidth(width);
-        CGFloat bubbleWidth = textSize.width + (2.0f * kLunaBubblePaddingH);
+        CGFloat innerWidth = MAX(textSize.width, thumbSize.width);
+        CGFloat bubbleWidth = innerWidth + (2.0f * kLunaBubblePaddingH);
         if (bubbleWidth > maxBubbleWidth) {
             bubbleWidth = maxBubbleWidth;
         }
-        CGFloat bubbleHeight = textSize.height + (2.0f * kLunaBubblePaddingV);
+        CGFloat bubbleHeight = contentHeight + (2.0f * kLunaBubblePaddingV);
         CGFloat bubbleX = width - kLunaSideMargin - bubbleWidth;
         if (bubbleX < kLunaSideMargin) {
             bubbleX = kLunaSideMargin;
         }
         bubbleX = floorf(bubbleX);
         _bubbleView.frame = CGRectMake(bubbleX, kLunaRowGutter, bubbleWidth, bubbleHeight);
-        _messageLabel.frame = CGRectMake(bubbleX + kLunaBubblePaddingH,
-                                         kLunaRowGutter + kLunaBubblePaddingV,
-                                         bubbleWidth - (2.0f * kLunaBubblePaddingH),
-                                         textSize.height);
-    } else if (_messageRole == LunaMessageRoleLuna) {
+
+        CGFloat contentX = bubbleX + kLunaBubblePaddingH;
+        CGFloat contentY = kLunaRowGutter + kLunaBubblePaddingV;
+        if (_messageThumbnail != nil && thumbSize.height > 0.0f) {
+            _imageView.hidden = NO;
+            _imageView.frame = CGRectMake(contentX, contentY, thumbSize.width, thumbSize.height);
+            contentY += thumbSize.height;
+            if (textSize.height > 0.0f) {
+                contentY += kLunaImageTextGap;
+            }
+        } else {
+            _imageView.hidden = YES;
+            _imageView.frame = CGRectZero;
+        }
+        if ([_messageText length] > 0) {
+            _messageLabel.hidden = NO;
+            _messageLabel.frame = CGRectMake(contentX,
+                                             contentY,
+                                             bubbleWidth - (2.0f * kLunaBubblePaddingH),
+                                             textSize.height);
+        } else {
+            _messageLabel.hidden = YES;
+            _messageLabel.frame = CGRectZero;
+        }
+        return;
+    }
+
+    _imageView.hidden = YES;
+    _imageView.frame = CGRectZero;
+    CGSize textSize = LunaMessageTextSize(_messageRole, _messageText, width);
+
+    if (_messageRole == LunaMessageRoleLuna) {
         _avatarView.frame = CGRectMake(kLunaSideMargin, kLunaRowGutter, kLunaAvatarSize, kLunaAvatarSize);
         _avatarLabel.frame = CGRectMake(0.0f, 0.0f, kLunaAvatarSize, kLunaAvatarSize);
         CGFloat labelX = kLunaSideMargin + kLunaAvatarSize + kLunaAvatarGap;
@@ -316,6 +476,10 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
         _typingLabel.textColor = LunaMutedTextColor();
         _typingLabel.font = [UIFont systemFontOfSize:15.0f];
         _typingLabel.textAlignment = NSTextAlignmentLeft;
+        _typingLabel.adjustsFontSizeToFitWidth = YES;
+        if ([_typingLabel respondsToSelector:@selector(setMinimumScaleFactor:)]) {
+            _typingLabel.minimumScaleFactor = 0.8f;
+        }
         [self.contentView addSubview:_typingLabel];
 
         _dotView = [[UIView alloc] initWithFrame:CGRectZero];
@@ -353,6 +517,12 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     _dotView.frame = CGRectMake(dotX, dotY, 8.0f, 8.0f);
 }
 
+- (void)setTypingText:(NSString *)text {
+    NSString *safeText = (text != nil && [text length] > 0) ? text : @"Luna está digitando...";
+    _typingLabel.text = safeText;
+    [self setNeedsLayout];
+}
+
 - (void)startPulsing {
     CALayer *dotLayer = _dotView.layer;
     [dotLayer removeAnimationForKey:@"luna.typing.pulse"];
@@ -375,7 +545,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 
 #pragma mark - Controlador
 
-@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate>
+@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverControllerDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIButton *composeButton;
@@ -389,7 +559,16 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 @property (nonatomic, strong) UIView *composerSeparator;
 @property (nonatomic, strong) UIView *inputPillView;
 @property (nonatomic, strong) UITextField *inputField;
+@property (nonatomic, strong) UIButton *attachButton;
 @property (nonatomic, strong) UIButton *sendButton;
+
+@property (nonatomic, strong) UIView *attachmentBarView;
+@property (nonatomic, strong) UIImageView *attachmentThumbView;
+@property (nonatomic, strong) UILabel *attachmentLabel;
+@property (nonatomic, strong) UIButton *removeAttachmentButton;
+@property (nonatomic, strong) NSData *pendingImageData;
+@property (nonatomic, strong) UIImage *pendingImageThumbnail;
+@property (nonatomic, strong) UIPopoverController *imagePopover;
 
 @property (nonatomic, strong) NSMutableArray *messages;
 @property (nonatomic, strong) NSURLConnection *connection;
@@ -399,6 +578,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 @property (nonatomic, assign) CGFloat keyboardOverlap;
 @property (nonatomic, assign) CGFloat lastLayoutWidth;
 @property (nonatomic, copy) NSString *pendingConfigText;
+@property (nonatomic, copy) NSString *typingStatusText;
 
 @end
 
@@ -506,7 +686,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     if ([self.inputField respondsToSelector:@selector(setTintColor:)]) {
         self.inputField.tintColor = LunaTextColor();
     }
-    UIView *leftPadding = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 16.0f, kLunaPillHeight)];
+    UIView *leftPadding = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 6.0f, kLunaPillHeight)];
     self.inputField.leftView = leftPadding;
     self.inputField.leftViewMode = UITextFieldViewModeAlways;
     UIView *rightPadding = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 8.0f, kLunaPillHeight)];
@@ -514,6 +694,16 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     self.inputField.rightViewMode = UITextFieldViewModeAlways;
     [self.inputField addTarget:self action:@selector(inputTextChanged) forControlEvents:UIControlEventEditingChanged];
     [self.inputPillView addSubview:self.inputField];
+
+    self.attachButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.attachButton.backgroundColor = [UIColor clearColor];
+    self.attachButton.titleLabel.font = [UIFont systemFontOfSize:19.0f];
+    [self.attachButton setTitle:@"📎" forState:UIControlStateNormal];
+    [self.attachButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
+    [self.attachButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
+    self.attachButton.accessibilityLabel = @"Anexar imagem";
+    [self.attachButton addTarget:self action:@selector(attachButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.inputPillView addSubview:self.attachButton];
 
     self.sendButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.sendButton.backgroundColor = [UIColor whiteColor];
@@ -525,6 +715,37 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     self.sendButton.accessibilityLabel = @"Enviar mensagem";
     [self.sendButton addTarget:self action:@selector(sendButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.inputPillView addSubview:self.sendButton];
+
+    // Barra de previa da imagem anexada (acima do composer)
+    self.attachmentBarView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.attachmentBarView.backgroundColor = LunaBackgroundColor();
+    self.attachmentBarView.hidden = YES;
+    [self.view addSubview:self.attachmentBarView];
+
+    self.attachmentThumbView = [[UIImageView alloc] initWithFrame:CGRectZero];
+    self.attachmentThumbView.backgroundColor = LunaSurfaceColor();
+    self.attachmentThumbView.contentMode = UIViewContentModeScaleAspectFill;
+    self.attachmentThumbView.clipsToBounds = YES;
+    self.attachmentThumbView.layer.cornerRadius = 8.0f;
+    [self.attachmentBarView addSubview:self.attachmentThumbView];
+
+    self.attachmentLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.attachmentLabel.backgroundColor = [UIColor clearColor];
+    self.attachmentLabel.text = @"Imagem anexada";
+    self.attachmentLabel.textColor = LunaMutedTextColor();
+    self.attachmentLabel.font = [UIFont systemFontOfSize:14.0f];
+    [self.attachmentBarView addSubview:self.attachmentLabel];
+
+    self.removeAttachmentButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.removeAttachmentButton.backgroundColor = LunaSurfaceColor();
+    self.removeAttachmentButton.layer.cornerRadius = 14.0f;
+    self.removeAttachmentButton.titleLabel.font = [UIFont boldSystemFontOfSize:16.0f];
+    [self.removeAttachmentButton setTitle:@"×" forState:UIControlStateNormal];
+    [self.removeAttachmentButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
+    [self.removeAttachmentButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
+    self.removeAttachmentButton.accessibilityLabel = @"Remover imagem";
+    [self.removeAttachmentButton addTarget:self action:@selector(removeAttachmentButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.attachmentBarView addSubview:self.removeAttachmentButton];
 
     [self updateSendButtonState];
     [self layoutInterface];
@@ -542,6 +763,8 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     NSURLConnection *activeConnection = self.connection;
     self.connection = nil;
     [activeConnection cancel];
+    self.imagePopover.delegate = nil;
+    self.imagePopover = nil;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -574,7 +797,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 
 - (void)didReceiveMemoryWarning {
     [super didReceiveMemoryWarning];
-    // A interface usa poucas subviews, sem imagens e com no maximo 200 mensagens.
+    // A interface usa miniaturas leves (ate 150 px) e no maximo 200 mensagens.
 }
 
 #pragma mark - Layout e teclado
@@ -595,11 +818,31 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     self.titleLabel.frame = CGRectMake(60.0f, 0.0f, width - 120.0f, kLunaHeaderHeight);
 
     CGFloat composerBottom = height - self.keyboardOverlap;
-    self.composerView.frame = CGRectMake(0.0f,
-                                         composerBottom - kLunaComposerHeight,
-                                         width,
-                                         kLunaComposerHeight);
+    CGFloat previewHeight = (self.pendingImageData != nil) ? kLunaPreviewBarHeight : 0.0f;
+    CGFloat composerY = composerBottom - kLunaComposerHeight;
+    self.composerView.frame = CGRectMake(0.0f, composerY, width, kLunaComposerHeight);
     self.composerSeparator.frame = CGRectMake(0.0f, 0.0f, width, 1.0f);
+
+    CGFloat previewY = composerY - previewHeight;
+    self.attachmentBarView.frame = CGRectMake(0.0f, previewY, width, previewHeight);
+    self.attachmentBarView.hidden = (previewHeight <= 0.0f);
+    if (previewHeight > 0.0f) {
+        CGFloat thumbY = floorf((kLunaPreviewBarHeight - kLunaPreviewThumbSize) / 2.0f);
+        self.attachmentThumbView.frame = CGRectMake(kLunaSideMargin,
+                                                    thumbY,
+                                                    kLunaPreviewThumbSize,
+                                                    kLunaPreviewThumbSize);
+        CGFloat labelX = kLunaSideMargin + kLunaPreviewThumbSize + 10.0f;
+        CGFloat labelWidth = width - labelX - kLunaSideMargin - 36.0f;
+        if (labelWidth < 40.0f) {
+            labelWidth = 40.0f;
+        }
+        self.attachmentLabel.frame = CGRectMake(labelX, 0.0f, labelWidth, kLunaPreviewBarHeight);
+        self.removeAttachmentButton.frame = CGRectMake(width - kLunaSideMargin - 28.0f,
+                                                       floorf((kLunaPreviewBarHeight - 28.0f) / 2.0f),
+                                                       28.0f,
+                                                       28.0f);
+    }
 
     CGFloat pillX = kLunaSideMargin;
     CGFloat pillWidth = width - (2.0f * pillX);
@@ -609,19 +852,25 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     CGFloat pillY = floorf((kLunaComposerHeight - kLunaPillHeight) / 2.0f);
     self.inputPillView.frame = CGRectMake(pillX, pillY, pillWidth, kLunaPillHeight);
 
+    self.attachButton.frame = CGRectMake(4.0f,
+                                         (kLunaPillHeight - kLunaAttachButtonSize) / 2.0f,
+                                         kLunaAttachButtonSize,
+                                         kLunaAttachButtonSize);
+
     CGFloat sendX = pillWidth - 4.0f - kLunaSendSize;
     self.sendButton.frame = CGRectMake(sendX,
                                        (kLunaPillHeight - kLunaSendSize) / 2.0f,
                                        kLunaSendSize,
                                        kLunaSendSize);
-    CGFloat fieldWidth = sendX - 2.0f;
+    CGFloat fieldX = 4.0f + kLunaAttachButtonSize + 2.0f;
+    CGFloat fieldWidth = sendX - 2.0f - fieldX;
     if (fieldWidth < 0.0f) {
         fieldWidth = 0.0f;
     }
-    self.inputField.frame = CGRectMake(0.0f, 0.0f, fieldWidth, kLunaPillHeight);
+    self.inputField.frame = CGRectMake(fieldX, 0.0f, fieldWidth, kLunaPillHeight);
 
     CGFloat tableTop = kLunaHeaderHeight;
-    CGFloat tableBottom = CGRectGetMinY(self.composerView.frame);
+    CGFloat tableBottom = (previewHeight > 0.0f) ? previewY : composerY;
     CGFloat tableHeight = tableBottom - tableTop;
     if (tableHeight < 0.0f) {
         tableHeight = 0.0f;
@@ -790,7 +1039,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
         return kLunaTypingRowHeight;
     }
     LunaMessage *message = [self.messages objectAtIndex:indexPath.row];
-    return LunaMessageRowHeight(message.role, message.text, tableView.bounds.size.width);
+    return LunaMessageRowHeight(message.role, message.text, message.thumbnail, tableView.bounds.size.width);
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
@@ -800,6 +1049,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
             cell = [[LunaTypingCell alloc] initWithStyle:UITableViewCellStyleDefault
                                          reuseIdentifier:kLunaTypingCellIdentifier];
         }
+        [cell setTypingText:(self.typingStatusText != nil ? self.typingStatusText : @"Luna está digitando...")];
         [cell startPulsing];
         return cell;
     }
@@ -812,6 +1062,190 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     LunaMessage *message = [self.messages objectAtIndex:indexPath.row];
     [cell configureWithMessage:message];
     return cell;
+}
+
+#pragma mark - Imagem e anexos
+
+- (void)updateAttachmentBar {
+    [self layoutInterface];
+    [self scrollToBottomAnimated:NO];
+}
+
+- (void)attachButtonTapped {
+    if (self.sending) {
+        return;
+    }
+    [self.view endEditing:YES];
+
+    if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypePhotoLibrary]) {
+        UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Galeria indisponível"
+                                                        message:@"Não foi possível acessar a galeria de fotos neste aparelho."
+                                                       delegate:nil
+                                              cancelButtonTitle:@"OK"
+                                              otherButtonTitles:nil];
+        [alert show];
+        return;
+    }
+
+    if (self.imagePopover != nil) {
+        self.imagePopover.delegate = nil;
+        [self.imagePopover dismissPopoverAnimated:NO];
+        self.imagePopover = nil;
+    }
+
+    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
+    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
+    picker.delegate = self;
+    picker.allowsEditing = NO;
+
+    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
+        UIPopoverController *popover = [[UIPopoverController alloc] initWithContentViewController:picker];
+        popover.delegate = self;
+        self.imagePopover = popover;
+        CGRect sourceRect = [self.attachButton convertRect:self.attachButton.bounds toView:self.view];
+        [popover presentPopoverFromRect:sourceRect
+                                 inView:self.view
+               permittedArrowDirections:UIPopoverArrowDirectionAny
+                               animated:YES];
+    } else {
+        [self presentViewController:picker animated:YES completion:nil];
+    }
+}
+
+- (void)removeAttachmentButtonTapped {
+    if (self.sending) {
+        return;
+    }
+    self.pendingImageData = nil;
+    self.pendingImageThumbnail = nil;
+    self.attachmentThumbView.image = nil;
+    [self updateAttachmentBar];
+    [self updateSendButtonState];
+}
+
+- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
+    if (self.imagePopover != nil) {
+        UIPopoverController *popover = self.imagePopover;
+        self.imagePopover = nil;
+        popover.delegate = nil;
+        [popover dismissPopoverAnimated:YES];
+    } else {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+    }
+}
+
+- (void)popoverControllerDidDismissPopover:(UIPopoverController *)popoverController {
+    if (popoverController == self.imagePopover) {
+        self.imagePopover = nil;
+    }
+}
+
+- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary *)info {
+    UIImage *original = [info objectForKey:UIImagePickerControllerOriginalImage];
+    if (self.imagePopover != nil) {
+        UIPopoverController *popover = self.imagePopover;
+        self.imagePopover = nil;
+        popover.delegate = nil;
+        [popover dismissPopoverAnimated:YES];
+    } else {
+        [picker dismissViewControllerAnimated:YES completion:nil];
+    }
+    if (original == nil) {
+        return;
+    }
+
+    __weak LunaChatViewController *weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        @autoreleasepool {
+            UIImage *reduzida = LunaResizedImage(original, (CGFloat)kLunaMaxImageDimension);
+            NSData *jpegData = nil;
+            UIImage *thumbnail = nil;
+            if (reduzida != nil) {
+                jpegData = UIImageJPEGRepresentation(reduzida, kLunaImageJPEGQuality);
+                thumbnail = LunaResizedImage(reduzida, kLunaThumbnailMaxDimension);
+            }
+            reduzida = nil;
+
+            dispatch_async(dispatch_get_main_queue(), ^{
+                LunaChatViewController *strongSelf = weakSelf;
+                if (strongSelf == nil) {
+                    return;
+                }
+                if (jpegData == nil || [jpegData length] == 0 || thumbnail == nil) {
+                    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Imagem inválida"
+                                                                    message:@"Não foi possível preparar a imagem. Escolha outra foto."
+                                                                   delegate:nil
+                                                          cancelButtonTitle:@"OK"
+                                                          otherButtonTitles:nil];
+                    [alert show];
+                    return;
+                }
+                strongSelf.pendingImageData = jpegData;
+                strongSelf.pendingImageThumbnail = thumbnail;
+                strongSelf.attachmentThumbView.image = thumbnail;
+                [strongSelf updateAttachmentBar];
+                [strongSelf updateSendButtonState];
+            });
+        }
+    });
+}
+
+- (NSString *)typingStatusForMessage:(NSString *)message hasImage:(BOOL)hasImage {
+    if (hasImage) {
+        return @"Analisando imagem...";
+    }
+    NSString *lower = [message lowercaseString];
+    NSArray *termos = [NSArray arrayWithObjects:
+        @"clima", @"previs", @"tempo em", @"tempo hoje", @"tempo agora", @"chover", @"chuva", @"temperatura",
+        @"notíci", @"notici", @"manchete", @"jornal", @"hoje", @"agora", @"atual", @"recente", @"ultim",
+        @"lançamento", @"lancamento", @"lançou", @"preço", @"preco", @"cotação", @"cotacao", @"dólar", @"dolar",
+        @"euro", @"bitcoin", @"bolsa", @"placar", @"jogo", @"resultado", @"campeonato", @"eleição", @"eleicao",
+        @"pesquis", @"procurar", @"buscar", @"internet", @"versão", @"versao", @"2025", @"2026", @"2027", @"2028",
+        nil];
+    for (NSUInteger i = 0; i < [termos count]; i += 1) {
+        NSString *termo = [termos objectAtIndex:i];
+        if ([lower rangeOfString:termo].location != NSNotFound) {
+            return @"Buscando dados...";
+        }
+    }
+    return @"Luna está digitando...";
+}
+
+- (void)showSourcesIfAny:(NSArray *)fontes {
+    if (![fontes isKindOfClass:[NSArray class]] || [fontes count] == 0) {
+        return;
+    }
+    NSMutableArray *linhas = [NSMutableArray array];
+    for (NSUInteger i = 0; i < [fontes count] && [linhas count] < 5; i += 1) {
+        id item = [fontes objectAtIndex:i];
+        if (![item isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSDictionary *dic = (NSDictionary *)item;
+        id urlObj = [dic objectForKey:@"url"];
+        if (![urlObj isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *url = (NSString *)urlObj;
+        if ([url length] == 0 || ([url rangeOfString:@"http://"].location != 0 && [url rangeOfString:@"https://"].location != 0)) {
+            continue;
+        }
+        id tituloObj = [dic objectForKey:@"titulo"];
+        NSString *titulo = [tituloObj isKindOfClass:[NSString class]] ? (NSString *)tituloObj : @"";
+        if ([titulo length] == 0) {
+            titulo = url;
+        }
+        if ([titulo length] > 110) {
+            titulo = [[titulo substringToIndex:110] stringByAppendingString:@"..."];
+        }
+        NSString *linha = [NSString stringWithFormat:@"%lu. %@\n%@", (unsigned long)([linhas count] + 1), titulo, url];
+        [linhas addObject:linha];
+    }
+    if ([linhas count] == 0) {
+        return;
+    }
+    NSString *texto = [NSString stringWithFormat:@"Fontes:\n%@", [linhas componentsJoinedByString:@"\n\n"]];
+    [self addMessageWithRole:LunaMessageRoleNotice text:texto];
 }
 
 #pragma mark - Conversa
@@ -845,9 +1279,12 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 
 - (void)updateSendButtonState {
     NSString *text = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    BOOL canSend = ([text length] > 0) && !self.sending;
+    BOOL hasImage = (self.pendingImageData != nil);
+    BOOL canSend = (([text length] > 0) || hasImage) && !self.sending;
     self.sendButton.enabled = canSend;
     self.sendButton.alpha = canSend ? 1.0f : 0.35f;
+    self.attachButton.enabled = !self.sending;
+    self.attachButton.alpha = self.sending ? 0.35f : 1.0f;
 }
 
 - (void)inputTextChanged {
@@ -864,14 +1301,25 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 
 - (void)composeButtonTapped {
     [self.view endEditing:YES];
+    if (self.imagePopover != nil) {
+        UIPopoverController *popover = self.imagePopover;
+        self.imagePopover = nil;
+        popover.delegate = nil;
+        [popover dismissPopoverAnimated:NO];
+    }
     [self cancelCurrentRequest];
     self.sending = NO;
+    self.typingStatusText = nil;
     [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
     self.inputField.text = @"";
+    self.pendingImageData = nil;
+    self.pendingImageThumbnail = nil;
+    self.attachmentThumbView.image = nil;
     [self.messages removeAllObjects];
     [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
                                                      text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
     [self updateSendButtonState];
+    [self layoutInterface];
     [self.tableView reloadData];
     [self scrollToBottomAnimated:NO];
 }
@@ -886,6 +1334,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 
 - (void)endSending {
     self.sending = NO;
+    self.typingStatusText = nil;
     [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
     [self updateSendButtonState];
     [self.tableView reloadData];
@@ -900,7 +1349,8 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
         return;
     }
     NSString *message = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([message length] == 0) {
+    BOOL hasImage = (self.pendingImageData != nil);
+    if ([message length] == 0 && !hasImage) {
         return;
     }
     if ([message length] > kLunaMaxMessageLength) {
@@ -926,13 +1376,26 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
         return;
     }
 
-    NSDictionary *payload = [NSDictionary dictionaryWithObject:message forKey:@"mensagem"];
+    NSMutableDictionary *payload = [NSMutableDictionary dictionary];
+    [payload setObject:message forKey:@"mensagem"];
+    NSData *imagemParaEnviar = self.pendingImageData;
+    if (hasImage && imagemParaEnviar != nil) {
+        NSString *base64 = LunaBase64String(imagemParaEnviar);
+        if ([base64 length] > 0) {
+            [payload setObject:base64 forKey:@"imagem"];
+        }
+    }
     NSError *jsonError = nil;
     NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
+    imagemParaEnviar = nil;
+    payload = nil;
     if (body == nil) {
         [self addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível preparar a mensagem."];
         return;
     }
+
+    NSString *statusText = [self typingStatusForMessage:message hasImage:hasImage];
+    self.typingStatusText = statusText;
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
                                                            cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
@@ -940,11 +1403,18 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/1.0" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/1.1" forHTTPHeaderField:@"User-Agent"];
     [request setHTTPBody:body];
+    body = nil;
 
+    UIImage *thumbnail = hasImage ? self.pendingImageThumbnail : nil;
     self.inputField.text = @"";
-    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleUser text:message]];
+    self.pendingImageData = nil;
+    self.pendingImageThumbnail = nil;
+    self.attachmentThumbView.image = nil;
+    [self layoutInterface];
+
+    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleUser text:message thumbnail:thumbnail]];
     [self trimMessagesIfNeeded];
     [self beginSending];
 
@@ -1004,9 +1474,14 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     if ([[json objectForKey:@"erro"] isKindOfClass:[NSString class]]) {
         erro = [json objectForKey:@"erro"];
     }
+    NSArray *fontes = nil;
+    if ([[json objectForKey:@"fontes"] isKindOfClass:[NSArray class]]) {
+        fontes = [json objectForKey:@"fontes"];
+    }
 
     if (statusCode >= 200 && statusCode < 300 && [resposta length] > 0) {
         [self addMessageWithRole:LunaMessageRoleLuna text:resposta];
+        [self showSourcesIfAny:fontes];
         return;
     }
 

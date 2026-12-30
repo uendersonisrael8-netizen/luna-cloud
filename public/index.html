@@ -15,9 +15,19 @@ h1 { font-size: 26px; margin: 0; }
 #mensagens { min-height: 120px; margin-bottom: 14px; }
 .msg { margin: 0 0 10px 0; padding: 10px 12px; border-left: 4px solid #6ea8ff; background-color: #1a2230; color: #f1f4f8; word-wrap: break-word; }
 .msg.usuario { border-left-color: #7bd88f; background-color: #1d2a22; }
+.miniatura { display: block; max-width: 220px; max-height: 220px; margin: 0 0 8px 0; border: 1px solid #3a4558; }
+.fontes { margin: 10px 0 0 0; padding: 8px 10px; border-top: 1px solid #344056; background-color: #151c27; font-size: 14px; line-height: 1.35; }
+.fontes-titulo { display: block; margin: 0 0 4px 0; color: #c8d1de; font-weight: bold; }
+.fonte-item { margin: 0 0 4px 0; word-wrap: break-word; }
+.fonte-item a { color: #8fc0ff; text-decoration: underline; }
 .rotulo { display: block; margin: 0 0 6px 0; color: #c8d1de; font-size: 15px; }
 .campo, .botao { -webkit-box-sizing: border-box; box-sizing: border-box; }
 .campo { display: block; width: 100%; padding: 12px; margin: 0 0 10px 0; background-color: #151a22; color: #f1f4f8; border: 1px solid #465268; font-family: Helvetica, Arial, sans-serif; font-size: 18px; line-height: 1.3; }
+.arquivo { padding: 9px; font-size: 16px; }
+.anexo { margin: 0 0 10px 0; padding: 8px; background-color: #151a22; border: 1px solid #465268; }
+.anexo-mini { display: block; max-width: 120px; max-height: 120px; margin: 0 0 8px 0; border: 1px solid #3a4558; }
+.botao-remover { display: block; width: 100%; min-height: 40px; padding: 8px 10px; background-color: #2a3342; color: #e6ecf5; border: 0; font-family: Helvetica, Arial, sans-serif; font-size: 15px; text-align: center; cursor: pointer; }
+.atividade { min-height: 20px; margin: 0 0 8px 0; color: #aab4c3; font-size: 14px; }
 .botao { display: block; width: 100%; min-height: 52px; padding: 12px 10px; margin: 0 0 10px 0; background-color: #2f6fd6; color: #ffffff; border: 0; font-family: Helvetica, Arial, sans-serif; font-size: 19px; font-weight: bold; text-align: center; cursor: pointer; }
 .botao.secundario { background-color: #2a3342; color: #e6ecf5; }
 .botao[disabled] { background-color: #3b4657; color: #aeb8c7; }
@@ -37,23 +47,44 @@ h1 { font-size: 26px; margin: 0; }
   <form id="formulario" action="/chat" method="post">
     <label class="rotulo" for="pergunta">Sua mensagem</label>
     <input class="campo" id="pergunta" name="mensagem" type="text" maxlength="2000" autocomplete="off" autocorrect="off" autocapitalize="sentences">
+    <label class="rotulo" for="arquivo">Imagem (opcional)</label>
+    <input class="campo arquivo" id="arquivo" name="imagem" type="file" accept="image/*">
+    <div class="anexo" id="anexo" style="display: none;">
+      <img class="anexo-mini" id="anexoMini" alt="Miniatura da imagem selecionada">
+      <button class="botao-remover" id="removerAnexo" type="button">Remover imagem</button>
+    </div>
+    <div class="atividade" id="atividade"></div>
     <button class="botao" id="enviar" type="submit">Enviar</button>
     <button class="botao secundario" id="limpar" type="button">Nova conversa</button>
     <div class="status" id="status"></div>
   </form>
-  <p class="dica">Respostas em texto simples, sem Markdown.</p>
+  <p class="dica">Respostas em texto simples, sem Markdown. Envie imagens e pergunte sobre clima, notícias ou qualquer assunto atual.</p>
 </div>
 <script>
 (function () {
   'use strict';
 
+  var MAX_LADO_IMAGEM = 512;
+  var QUALIDADE_IMAGEM = 0.6;
+  var TAMANHO_MAX_ARQUIVO = 12 * 1024 * 1024;
+  var LIMITE_TEMPO_MS = 75000;
+  var MAX_FONTES = 5;
+  var PADRAO_TEMPO_REAL = /(clima|previs|temperatura|chuva|chover|chove|umidade|vento|meteorolog|tempo (em|hoje|agora|no|na|para|de|da|do)|not[ií]cia|not[ií]cias|manchete|jornal|\bhoje\b|\bagora\b|atualmente|\batual\b|\batuais\b|recente|\bultim[oa]s?\b|lan[cç]amento|lan[cç]ou|lan[cç]ar|vers[aã]o|atualiza[cç][aã]o|pre[cç]o|cota[cç][aã]o|d[oó]lar|euro|bitcoin|bolsa|a[cç][oõ]es|placar|\bjogo|resultado|campeonato|elei[cç][aã]o|pesquis|procurar|\bbuscar\b|internet|quem ganhou|estreia|streaming|dispon[ií]vel|infla[cç][aã]o|20(2[5-9]))/i;
+
   var formulario = document.getElementById('formulario');
   var campo = document.getElementById('pergunta');
+  var arquivo = document.getElementById('arquivo');
   var botaoEnviar = document.getElementById('enviar');
   var botaoLimpar = document.getElementById('limpar');
+  var botaoRemoverAnexo = document.getElementById('removerAnexo');
   var mensagens = document.getElementById('mensagens');
   var status = document.getElementById('status');
+  var atividade = document.getElementById('atividade');
+  var anexo = document.getElementById('anexo');
+  var anexoMini = document.getElementById('anexoMini');
   var ocupado = false;
+  var imagemPendente = null;
+  var processandoImagem = false;
 
   function rolarParaFim() {
     var altura = document.body.scrollHeight;
@@ -63,19 +94,80 @@ h1 { font-size: 26px; margin: 0; }
     window.scrollTo(0, altura);
   }
 
-  function adicionarMensagem(texto, classe) {
+  function adicionarMensagem(texto, classe, imagem) {
     var bloco = document.createElement('div');
-    var linhas = String(texto).split('\n');
+    var textoLimpo = String(texto === null || texto === undefined ? '' : texto);
+    var linhas;
     var i;
     bloco.className = 'msg ' + classe;
-    for (i = 0; i < linhas.length; i += 1) {
-      if (i > 0) {
-        bloco.appendChild(document.createElement('br'));
+    if (imagem) {
+      var miniatura = document.createElement('img');
+      miniatura.className = 'miniatura';
+      miniatura.alt = 'Imagem enviada';
+      miniatura.src = imagem;
+      bloco.appendChild(miniatura);
+    }
+    if (textoLimpo !== '') {
+      linhas = textoLimpo.split('\n');
+      for (i = 0; i < linhas.length; i += 1) {
+        if (i > 0) {
+          bloco.appendChild(document.createElement('br'));
+        }
+        bloco.appendChild(document.createTextNode(linhas[i]));
       }
-      bloco.appendChild(document.createTextNode(linhas[i]));
     }
     mensagens.appendChild(bloco);
     rolarParaFim();
+    return bloco;
+  }
+
+  function adicionarFontes(bloco, fontes) {
+    var caixa;
+    var titulo;
+    var total = 0;
+    var i;
+    var item;
+    var url;
+    var nome;
+    var linha;
+    var link;
+
+    if (!bloco || !fontes || typeof fontes.length !== 'number' || fontes.length === 0) {
+      return;
+    }
+    caixa = document.createElement('div');
+    caixa.className = 'fontes';
+    titulo = document.createElement('span');
+    titulo.className = 'fontes-titulo';
+    titulo.appendChild(document.createTextNode('Fontes:'));
+    caixa.appendChild(titulo);
+
+    for (i = 0; i < fontes.length && total < MAX_FONTES; i += 1) {
+      item = fontes[i];
+      if (!item || typeof item.url !== 'string') {
+        continue;
+      }
+      url = item.url;
+      if (url.indexOf('http://') !== 0 && url.indexOf('https://') !== 0) {
+        continue;
+      }
+      nome = (typeof item.titulo === 'string' && item.titulo !== '') ? item.titulo : url;
+      linha = document.createElement('div');
+      linha.className = 'fonte-item';
+      link = document.createElement('a');
+      link.href = url;
+      link.target = '_blank';
+      link.rel = 'noopener noreferrer';
+      link.appendChild(document.createTextNode((total + 1) + '. ' + nome));
+      linha.appendChild(link);
+      caixa.appendChild(linha);
+      total += 1;
+    }
+
+    if (total > 0) {
+      bloco.appendChild(caixa);
+      rolarParaFim();
+    }
   }
 
   function definirStatus(texto) {
@@ -85,15 +177,157 @@ h1 { font-size: 26px; margin: 0; }
     }
   }
 
-  function definirOcupado(valor) {
+  function definirAtividade(texto) {
+    atividade.innerHTML = '';
+    if (texto) {
+      atividade.appendChild(document.createTextNode(texto));
+    }
+  }
+
+  function definirOcupado(valor, rotulo) {
     ocupado = valor;
     botaoEnviar.disabled = valor;
-    botaoEnviar.innerHTML = valor ? 'Aguarde...' : 'Enviar';
+    botaoEnviar.innerHTML = '';
+    botaoEnviar.appendChild(document.createTextNode(valor ? (rotulo || 'Aguarde...') : 'Enviar'));
+    try {
+      arquivo.disabled = valor;
+      botaoRemoverAnexo.disabled = valor;
+    } catch (ignorado) {}
+  }
+
+  function limparCampoArquivo() {
+    try {
+      arquivo.value = '';
+    } catch (ignorado) {}
+  }
+
+  function limparAnexo() {
+    imagemPendente = null;
+    anexoMini.removeAttribute('src');
+    anexo.style.display = 'none';
+    limparCampoArquivo();
+  }
+
+  function mostrarAnexo(dataUrl) {
+    imagemPendente = dataUrl;
+    anexoMini.src = dataUrl;
+    anexo.style.display = 'block';
+  }
+
+  function processarArquivo(file) {
+    var tipo;
+    var testeCanvas;
+    var leitor;
+    var leitorLocal;
+
+    if (!file || ocupado) {
+      return;
+    }
+    tipo = file.type ? String(file.type).toLowerCase() : '';
+    if (tipo !== '' && tipo.indexOf('image/') !== 0) {
+      definirStatus('Escolha um arquivo de imagem (JPEG, PNG ou similar).');
+      limparCampoArquivo();
+      return;
+    }
+    if (file.size && file.size > TAMANHO_MAX_ARQUIVO) {
+      definirStatus('Imagem muito grande. Escolha uma imagem de até 12 MB.');
+      limparCampoArquivo();
+      return;
+    }
+    if (typeof FileReader === 'undefined' || typeof Image === 'undefined') {
+      definirStatus('Este navegador não suporta envio de imagens. Use um aparelho mais novo para anexar fotos.');
+      limparCampoArquivo();
+      return;
+    }
+    testeCanvas = document.createElement('canvas');
+    if (!testeCanvas || !testeCanvas.getContext || !testeCanvas.getContext('2d')) {
+      definirStatus('Este navegador não suporta redimensionar imagens. Use um aparelho mais novo para anexar fotos.');
+      limparCampoArquivo();
+      return;
+    }
+
+    processandoImagem = true;
+    definirStatus('Preparando imagem...');
+    leitor = new FileReader();
+    leitor.onerror = function () {
+      processandoImagem = false;
+      definirStatus('Não foi possível ler a imagem. Tente novamente.');
+      limparCampoArquivo();
+    };
+    leitor.onload = function (evento) {
+      var imagem = new Image();
+      var origem = evento && evento.target ? evento.target : leitor;
+      imagem.onerror = function () {
+        processandoImagem = false;
+        definirStatus('Arquivo de imagem inválido. Escolha outra foto.');
+        limparCampoArquivo();
+      };
+      imagem.onload = function () {
+        var largura = imagem.width || imagem.naturalWidth;
+        var altura = imagem.height || imagem.naturalHeight;
+        var escala;
+        var novaLargura;
+        var novaAltura;
+        var canvas;
+        var ctx;
+        var dataUrl;
+        try {
+          if (!largura || !altura) {
+            throw new Error('dimensoes');
+          }
+          escala = Math.min(1, MAX_LADO_IMAGEM / Math.max(largura, altura));
+          novaLargura = Math.max(1, Math.round(largura * escala));
+          novaAltura = Math.max(1, Math.round(altura * escala));
+          canvas = document.createElement('canvas');
+          canvas.width = novaLargura;
+          canvas.height = novaAltura;
+          ctx = canvas.getContext('2d');
+          if (!ctx) {
+            throw new Error('canvas');
+          }
+          ctx.fillStyle = '#ffffff';
+          ctx.fillRect(0, 0, novaLargura, novaAltura);
+          ctx.drawImage(imagem, 0, 0, novaLargura, novaAltura);
+          dataUrl = canvas.toDataURL('image/jpeg', QUALIDADE_IMAGEM);
+          canvas.width = 0;
+          canvas.height = 0;
+          imagem = null;
+          if (!dataUrl || dataUrl.indexOf('data:image/jpeg') !== 0) {
+            throw new Error('dataurl');
+          }
+          mostrarAnexo(dataUrl);
+          processandoImagem = false;
+          definirStatus('');
+        } catch (erro) {
+          processandoImagem = false;
+          definirStatus('Não foi possível preparar a imagem. Escolha outra foto.');
+          limparCampoArquivo();
+        }
+      };
+      try {
+        imagem.src = origem.result;
+      } catch (erroImagem) {
+        processandoImagem = false;
+        definirStatus('Não foi possível carregar a imagem. Tente novamente.');
+        limparCampoArquivo();
+      }
+    };
+    try {
+      leitor.readAsDataURL(file);
+    } catch (erroLeitura) {
+      processandoImagem = false;
+      definirStatus('Não foi possível ler a imagem. Tente novamente.');
+      limparCampoArquivo();
+    }
   }
 
   function enviar() {
     var texto = campo.value;
+    var imagem = imagemPendente;
+    var rotulo = 'Aguarde...';
+    var textoAtividade = 'Luna está digitando...';
     var corpo;
+    var payload;
     var xhr;
     var temporizador;
     var respondido = false;
@@ -101,10 +335,14 @@ h1 { font-size: 26px; margin: 0; }
     if (ocupado) {
       return;
     }
+    if (processandoImagem) {
+      definirStatus('Aguarde a imagem terminar de ser preparada.');
+      return;
+    }
 
     texto = texto.replace(/^\s+|\s+$/g, '');
-    if (!texto) {
-      definirStatus('Digite uma mensagem antes de enviar.');
+    if (!texto && !imagem) {
+      definirStatus('Digite uma mensagem ou anexe uma imagem antes de enviar.');
       campo.focus();
       return;
     }
@@ -113,13 +351,36 @@ h1 { font-size: 26px; margin: 0; }
       return;
     }
 
-    adicionarMensagem(texto, 'usuario');
+    if (imagem) {
+      rotulo = 'Analisando...';
+      textoAtividade = 'Analisando imagem...';
+    } else if (PADRAO_TEMPO_REAL.test(texto)) {
+      rotulo = 'Buscando...';
+      textoAtividade = 'Buscando dados...';
+    }
+
+    adicionarMensagem(texto, 'usuario', imagem);
     definirStatus('');
-    definirOcupado(true);
+    definirAtividade(textoAtividade);
+    definirOcupado(true, rotulo);
     campo.value = '';
+    limparAnexo();
+
+    payload = { mensagem: texto };
+    if (imagem) {
+      payload.imagem = imagem;
+    }
+    imagem = null;
+    try {
+      corpo = JSON.stringify(payload);
+    } catch (erroJson) {
+      definirOcupado(false);
+      definirAtividade('');
+      definirStatus('Não foi possível preparar a mensagem. Tente novamente.');
+      return;
+    }
 
     xhr = window.XMLHttpRequest ? new XMLHttpRequest() : new ActiveXObject('Microsoft.XMLHTTP');
-    corpo = '{"mensagem":' + JSON.stringify(texto) + '}';
 
     temporizador = setTimeout(function () {
       if (respondido) {
@@ -130,13 +391,15 @@ h1 { font-size: 26px; margin: 0; }
         xhr.abort();
       } catch (ignorado) {}
       definirOcupado(false);
+      definirAtividade('');
       definirStatus('A Luna demorou para responder. Tente novamente.');
       rolarParaFim();
-    }, 50000);
+    }, LIMITE_TEMPO_MS);
 
     xhr.onreadystatechange = function () {
       var dados;
       var mensagem;
+      var bloco;
 
       if (xhr.readyState !== 4 || respondido) {
         return;
@@ -144,6 +407,7 @@ h1 { font-size: 26px; margin: 0; }
       respondido = true;
       clearTimeout(temporizador);
       definirOcupado(false);
+      definirAtividade('');
 
       if (xhr.status === 200) {
         try {
@@ -152,7 +416,8 @@ h1 { font-size: 26px; margin: 0; }
           dados = null;
         }
         if (dados && typeof dados.resposta === 'string' && dados.resposta !== '') {
-          adicionarMensagem(dados.resposta, 'luna');
+          bloco = adicionarMensagem(dados.resposta, 'luna');
+          adicionarFontes(bloco, dados.fontes);
           rolarParaFim();
           return;
         }
@@ -179,10 +444,12 @@ h1 { font-size: 26px; margin: 0; }
 
     try {
       xhr.send(corpo);
+      corpo = null;
     } catch (erroEnvio) {
       respondido = true;
       clearTimeout(temporizador);
       definirOcupado(false);
+      definirAtividade('');
       definirStatus('Não consegui enviar a mensagem. Tente novamente.');
     }
   }
@@ -190,6 +457,21 @@ h1 { font-size: 26px; margin: 0; }
   formulario.onsubmit = function () {
     enviar();
     return false;
+  };
+
+  arquivo.onchange = function () {
+    var file = arquivo.files && arquivo.files[0] ? arquivo.files[0] : null;
+    if (file) {
+      processarArquivo(file);
+    }
+  };
+
+  botaoRemoverAnexo.onclick = function () {
+    if (ocupado) {
+      return;
+    }
+    limparAnexo();
+    definirStatus('');
   };
 
   botaoLimpar.onclick = function () {

@@ -2,9 +2,11 @@
 
 API ponte para o Gemini + página de chat ultraleve, feita para rodar de graça no Render.com e abrir no Safari de iPads antigos (iOS 5 / iOS 7, 256 MB de RAM).
 
-- **Backend:** Node.js 22+, Express, dotenv e `@google/genai`.
-- **Frontend:** um único HTML com CSS simples e JavaScript ES5 (`XMLHttpRequest`), sem bibliotecas, imagens ou fontes externas.
-- **Contexto:** cada sessão guarda as últimas **10 mensagens** (5 perguntas + 5 respostas) em memória.
+- **Backend:** Node.js 22+, Express, dotenv, `sharp` (processamento de imagens no servidor) e `@google/genai`.
+- **Frontend:** um único HTML com CSS simples e JavaScript ES5 (`XMLHttpRequest`, `FileReader` e canvas), sem bibliotecas, imagens ou fontes externas.
+- **Visão:** aceita imagens JPEG, PNG, WebP ou GIF (até 4 MB), redimensiona para no máximo 512×512 px no servidor e envia ao Gemini como conteúdo multimodal (objetos, animais, pessoas, ambientes, OCR, screenshots, documentos e gráficos).
+- **Tempo real:** injeta data/hora no fuso de Brasília no prompt; tenta a ferramenta oficial `google_search` do Gemini e, se ela falhar ou estiver sem cota, usa ferramentas locais com Open-Meteo (clima), Bing RSS, Wikipédia e Google Notícias, devolvendo também a lista de `fontes`.
+- **Contexto:** cada sessão guarda as últimas **10 mensagens** (5 perguntas + 5 respostas) em memória. Imagens não ficam guardadas em base64 no histórico; apenas o texto da conversa.
 - **Modelo:** `gemini-3.5-flash-lite` com raciocínio mínimo (rápido e adequado ao plano gratuito). O `gemini-2.5-flash` não está mais disponível para novas chaves (a API retorna HTTP 404 e recomenda o `gemini-3.5-flash-lite`).
 
 ## Estrutura
@@ -52,19 +54,35 @@ Variável opcional: `PORT` (padrão `3000`). O modelo usado na chamada ao Gemini
 
 ### `POST /chat`
 
-Recebe:
+Recebe texto, imagem ou os dois juntos:
 
 ```json
 { "mensagem": "Olá, Luna!" }
 ```
 
+```json
+{
+  "mensagem": "O que está escrito nesta imagem?",
+  "imagem": "data:image/jpeg;base64,/9j/4AAQ..."
+}
+```
+
+O campo `imagem` é opcional e aceita base64 puro ou data URL (`data:image/jpeg;base64,...`). Formatos aceitos: JPEG, PNG, WebP e GIF, com até 4 MB depois de decodificada (limite total do corpo JSON: 6 MB). O servidor valida os bytes mágicos, redimensiona para no máximo 512×512 px, converte para JPEG e descarta o base64 ao montar o histórico. Se a mensagem vier vazia com imagem, a Luna usa um pedido padrão de descrição detalhada.
+
 Responde:
 
 ```json
-{ "resposta": "Olá! Como posso ajudar?" }
+{
+  "resposta": "Olá! Como posso ajudar?",
+  "fontes": [
+    { "titulo": "Open-Meteo (clima em tempo real)", "url": "https://open-meteo.com/" }
+  ]
+}
 ```
 
-A resposta vem em texto simples, sem Markdown, com limite de 2.000 caracteres por mensagem. O histórico fica em memória por sessão (identificada por cookie `HttpOnly` na página web; chamadas diretas sem cookie usam uma sessão anônima compartilhada) e é apagado quando o serviço reinicia ou hiberna.
+`fontes` só aparece quando a resposta usou dados pesquisados. A resposta vem em texto simples, sem Markdown, com limite de 2.000 caracteres por mensagem. O histórico fica em memória por sessão (identificada por cookie `HttpOnly` na página web; chamadas diretas sem cookie usam uma sessão anônima compartilhada) e é apagado quando o serviço reinicia ou hiberna.
+
+Erros de validação retornam JSON `{ "erro": "..." }` com status 400 (dados inválidos), 413 (mensagem/imagem/corpo grande demais) ou 415 (formato de imagem não suportado). Falhas do Gemini retornam 429, 502, 503 ou 504 sem expor detalhes internos.
 
 Exemplo com `curl`:
 
@@ -74,11 +92,29 @@ curl -X POST http://localhost:3000/chat \
   -d "{\"mensagem\":\"Olá, Luna!\"}"
 ```
 
+### Pesquisa e dados em tempo real
+
+1. O sistema injeta no prompt a data e a hora atuais no horário de Brasília (`America/Sao_Paulo`).
+2. Para perguntas que pedem dados atuais (clima, notícias, preços, lançamentos, esportes etc.), o servidor tenta primeiro a ferramenta oficial `google_search` do Gemini.
+3. Se a ferramenta do Google falhar (por exemplo, HTTP 429 de cota do plano gratuito), o servidor pausa novas tentativas por 10 minutos e usa ferramentas locais por function calling:
+   - `consultar_clima`: geocodificação e previsão na Open-Meteo (sem chave, em tempo real).
+   - `pesquisar_web`: Bing RSS, Wikipédia em português e Google Notícias (para consultas de notícias), com timeout de 8 segundos por fonte.
+4. As fontes usadas são devolvidas em `fontes` e exibidas junto da resposta no web app e no app nativo.
+
+### Interface web (Safari iOS 7 e navegadores modernos)
+
+- HTML/CSS/JavaScript ES5 puro (`var`, `function`, `XMLHttpRequest`, `FileReader` e canvas), sem `fetch`, `const`/`let`, `async`/`await`, setas ou template strings.
+- Campo de arquivo `accept="image/*"` adaptado ao Safari antigo: a imagem é lida com `FileReader`, desenhada em canvas com no máximo 512 px e exportada como JPEG 0,6 antes do envio; o backend refaz o processamento com `sharp`.
+- Miniatura de prévia com botão de remover, miniatura no balão do usuário, indicador de atividade ("Analisando imagem...", "Buscando dados..." ou "Luna está digitando...") e lista de fontes com links clicáveis abaixo da resposta.
+- Se o navegador não tiver `FileReader` ou canvas, o envio de texto continua funcionando e uma mensagem explica que fotos não são suportadas naquele navegador.
+- O histórico da conversa permanece na tela e no servidor durante a sessão; "Nova conversa" abre `/?novo=1` e reinicia o cookie de sessão.
+
 ### Outras rotas
 
 - `GET /` — interface do chat.
 - `GET /?novo=1` — inicia uma nova conversa (novo cookie de sessão).
-- `GET /health` — verificação simples de saúde (`{ "ok": true }`).
+- `GET /health` — verificação simples de saúde (`{ "ok": true, "servico": "luna-cloud" }`).
+- `GET /ping` — verificação leve usada pelo keepalive (`{ "ok": true }`).
 
 ## Subir para o GitHub
 
@@ -126,13 +162,25 @@ Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema cost
 
 > Segurança: TLS 1.0 é obsoleto. Ative-o apenas se precisar mesmo do iPad antigo e não use esse domínio para dados sensíveis. Se um dia o iPad deixar de ser usado, volte a Minimum TLS Version para **TLS 1.2** ou superior.
 
+## Testes e limitações conhecidas
+
+- Testado localmente com Node.js 22: conversa normal, memória de histórico, visão com OCR em imagem JPEG (data URL e base64 puro), descrição de imagem sem texto, clima via Open-Meteo, notícias via Google Notícias/Bing/Wikipédia, exibição de `fontes`, validações 400/413/415 e rota 404.
+- A ferramenta `google_search` do Gemini retornou HTTP 429 (cota do plano gratuito da chave usada) durante os testes; o servidor detecta, pausa a tentativa por 10 minutos e usa o fallback local. Quando a cota do Google Search estiver disponível, ela é usada automaticamente.
+- O Safari do iOS 7 e o iPad 1 físico não foram testados diretamente nesta máquina (Windows). O HTML foi validado como ES5 e usa apenas APIs suportadas pelo Safari iOS 7 (`XMLHttpRequest`, `FileReader`, canvas, `JSON`); recomenda-se um teste final no aparelho com o IPA gerado pelo GitHub Actions.
+- No app nativo, as fontes são exibidas como texto (títulos e URLs) em uma mensagem de aviso; não há links clicáveis nem seleção de texto no iOS 7. No web app os links são clicáveis.
+- O app nativo envia as requisições sem cookie de sessão, então usa a sessão anônima do servidor (comportamento já existente); o botão "+" limpa apenas a conversa local.
+- O plano gratuito do Render hiberna e apaga o histórico em memória; a primeira resposta após acordar pode demorar até cerca de 1 minuto.
+
 ## App nativo iOS (iPad 1)
 
 O projeto `app-ios/` é um app Objective-C puro feito com [Theos](https://theos.dev), sem Storyboards e sem dependências externas, voltado ao iPad 1 (ARMv7, iOS 5.1.1 ou iOS 7):
 
-- Interface escura e simples: área de conversa, campo de texto, botão **Enviar** e botão **Configurar Servidor** no topo.
+- Interface escura e simples: área de conversa, campo de texto, botão **Enviar**, botão de anexo (clipe 📎) dentro da pílula de texto e botão **Configurar Servidor** no topo.
 - A URL do servidor (ex.: `https://seu-app.onrender.com`) fica salva em `NSUserDefaults`; se você colar a URL com `/chat` no final, o app remove o sufixo automaticamente.
-- As mensagens são enviadas por `POST /chat` com `{"mensagem":"..."}` usando `NSURLConnection` e a resposta `resposta` é exibida no chat.
+- As mensagens são enviadas por `POST /chat` com `{"mensagem":"..."}` (e `"imagem":"<base64>"` quando há foto) usando `NSURLConnection`.
+- **Anexar imagem:** o botão de clipe abre `UIImagePickerController` na galeria (em `UIPopoverController` no iPad). A foto é redimensionada para no máximo 512×512 px e comprimida em JPEG 0,5 em segundo plano; uma miniatura leve de até 150 px aparece na prévia acima do campo e no balão da conversa. O `NSData` grande é liberado logo após montar a requisição.
+- **Indicadores:** a linha de digitação mostra "Analisando imagem...", "Buscando dados..." ou "Luna está digitando..." conforme o envio, sem bloquear a interface.
+- **Fontes:** quando o servidor devolve `fontes`, o app mostra os títulos e links em uma mensagem de aviso abaixo da resposta (os links são texto copiável por leitura; não são clicáveis no app nativo).
 - O app abre já com uma saudação e mostra avisos no próprio chat em caso de erro de rede, servidor não configurado ou resposta inválida.
 
 O workflow `.github/workflows/build-ipa.yml` instala Theos, o toolchain iOS e o SDK `iPhoneOS7.1.sdk` em um runner Linux, compila com `ARCHS := armv7`, gera o pacote e publica o arquivo **`LunaIA.ipa`** como artefato do GitHub Actions (aba **Actions → Build iOS IPA → Artifacts**).
@@ -173,6 +221,7 @@ O Worker publicado fica em `http://luna-ipad.uendersonisrael11.workers.dev` (HTT
 ### Hibernação do Render e respostas de emergência
 
 - Quando o Render está dormindo ou retorna status diferente de 200, HTML, JSON inválido/sem `resposta`, redirecionamento, falha de rede ou timeout, o Worker devolve **HTTP 200** com o JSON `{"resposta":"Estou acordando o servidor, mande sua mensagem novamente em 20 segundos!"}`. Assim o app do iPad não mostra "resposta inválida".
+- Exceção: erros de validação do `/chat` (HTTP 400, 413, 415 ou 429 com JSON `erro`) são repassados com o status e o JSON originais, para o app mostrar o motivo real (imagem inválida, grande demais etc.).
 - `GET /ping` no `server.js` responde `{"ok":true}` e é leve (não chama o Gemini).
 - O workflow `.github/workflows/keepalive.yml` pinga `https://luna-cloud-1sta.onrender.com/ping` a cada 5 minutos usando o cron gratuito do GitHub Actions em repositório público. Para disparar na hora: aba **Actions → Manter Render acordado → Run workflow**.
 - Alternativa com UptimeRobot (grátis): crie a conta, clique em **Add New Monitor → HTTP(s)**, use a URL `https://luna-cloud-1sta.onrender.com/ping`, intervalo **5 minutes**, salve. O monitor mantém o serviço acordado mesmo sem o GitHub Actions.

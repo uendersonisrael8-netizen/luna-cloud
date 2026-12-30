@@ -9,6 +9,9 @@
  * Se o Render estiver dormindo, responder com erro, redirecionamento ou HTML,
  * o Worker devolve sempre HTTP 200 com um JSON válido no formato esperado
  * pelo app ({"resposta":"..."}), evitando a mensagem de resposta inválida.
+ * Exceção: erros de validação do /chat (400/413/415/429 com JSON {"erro":...})
+ * são repassados com o status original para o app exibir o motivo real.
+ * O corpo da requisição (incluindo imagens em base64) é repassado sem alteração.
  */
 
 const TARGET_URL = 'https://luna-cloud-1sta.onrender.com';
@@ -139,6 +142,21 @@ export default {
       respostaValida = jsonValido && typeof dados.resposta === 'string' && dados.resposta.trim().length > 0;
     } else if (ehPing) {
       respostaValida = jsonValido && dados.ok === true;
+    }
+
+    // Erros de validacao do /chat (mensagem vazia, imagem invalida/grande, limite
+    // de uso) voltam como JSON amigavel com o status original para o app mostrar
+    // o motivo real em vez da mensagem de servidor acordando.
+    const erroClienteValido = ehChat &&
+      upstream.status >= 400 && upstream.status < 500 && upstream.status !== 404 &&
+      jsonValido && typeof dados.erro === 'string' && dados.erro.trim().length > 0;
+    if (erroClienteValido) {
+      const responseHeaders = montarCabecalhosResposta(upstream.headers, target);
+      return new Response(rawBody, {
+        status: upstream.status,
+        statusText: upstream.statusText || 'Error',
+        headers: responseHeaders
+      });
     }
 
     if (upstream.status !== 200 || ehRespostaHtml(contentType, rawBody) || !respostaValida) {

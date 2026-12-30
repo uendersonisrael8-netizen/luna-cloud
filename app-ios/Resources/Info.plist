@@ -24,15 +24,17 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.0</string>
+	<string>1.1</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>1.0</string>
+	<string>2</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>MinimumOSVersion</key>
 	<string>5.1</string>
+	<key>NSPhotoLibraryUsageDescription</key>
+	<string>A galeria de fotos é usada para escolher imagens e enviar para a Luna.</string>
 	<key>UIDeviceFamily</key>
 	<array>
 		<integer>2</integer>

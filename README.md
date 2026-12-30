@@ -108,6 +108,7 @@ curl -X POST http://localhost:3000/chat \
 - Miniatura de prévia com botão de remover, miniatura no balão do usuário, indicador de atividade ("Analisando imagem...", "Buscando dados..." ou "Luna está digitando...") e lista de fontes com links clicáveis abaixo da resposta.
 - Se o navegador não tiver `FileReader` ou canvas, o envio de texto continua funcionando e uma mensagem explica que fotos não são suportadas naquele navegador.
 - O histórico da conversa permanece na tela e no servidor durante a sessão; "Nova conversa" abre `/?novo=1` e reinicia o cookie de sessão.
+- **Conexão automática:** ao abrir, o web app consulta `GET /ping` na mesma origem e mostra no topo o indicador **Conectando...**, **Conectado** ou **Servidor indisponível**. A verificação se repete a cada 25 segundos (e ao voltar o foco ou a internet), com reconexão automática em backoff de 5 a 30 segundos em caso de falha; uma resposta válida de `/chat` também confirma a conexão.
 
 ### Outras rotas
 
@@ -165,6 +166,7 @@ Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema cost
 ## Testes e limitações conhecidas
 
 - Testado localmente com Node.js 22: conversa normal, memória de histórico, visão com OCR em imagem JPEG (data URL e base64 puro), descrição de imagem sem texto, clima via Open-Meteo, notícias via Google Notícias/Bing/Wikipédia, exibição de `fontes`, validações 400/413/415 e rota 404.
+- Conexão automática testada com `/ping` real (Render e Worker) e com o HTML validado como ES5; o app nativo foi compilado no GitHub Actions (build do IPA) e a descoberta de URL usa os endereços reais publicados do Worker e do Render.
 - A ferramenta `google_search` do Gemini retornou HTTP 429 (cota do plano gratuito da chave usada) durante os testes; o servidor detecta, pausa a tentativa por 10 minutos e usa o fallback local. Quando a cota do Google Search estiver disponível, ela é usada automaticamente.
 - O Safari do iOS 7 e o iPad 1 físico não foram testados diretamente nesta máquina (Windows). O HTML foi validado como ES5 e usa apenas APIs suportadas pelo Safari iOS 7 (`XMLHttpRequest`, `FileReader`, canvas, `JSON`); recomenda-se um teste final no aparelho com o IPA gerado pelo GitHub Actions.
 - No app nativo, as fontes são exibidas como texto (títulos e URLs) em uma mensagem de aviso; não há links clicáveis nem seleção de texto no iOS 7. No web app os links são clicáveis.
@@ -175,13 +177,15 @@ Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema cost
 
 O projeto `app-ios/` é um app Objective-C puro feito com [Theos](https://theos.dev), sem Storyboards e sem dependências externas, voltado ao iPad 1 (ARMv7, iOS 5.1.1 ou iOS 7):
 
-- Interface escura e simples: área de conversa, campo de texto, botão **Enviar**, botão de anexo (clipe 📎) dentro da pílula de texto e botão **Configurar Servidor** no topo.
-- A URL do servidor (ex.: `https://seu-app.onrender.com`) fica salva em `NSUserDefaults`; se você colar a URL com `/chat` no final, o app remove o sufixo automaticamente.
+- Interface escura e simples: área de conversa, campo de texto, botão **Enviar**, botão de anexo (clipe 📎) dentro da pílula de texto e botão **Configurar Servidor** (engrenagem) no topo.
+- **Conexão automática:** ao abrir, o app testa `GET /ping` nos endereços reais configurados em `Info.plist` (`LunaAutoServerURLs`) e no fallback embutido — primeiro o Worker HTTP `http://luna-ipad.uendersonisrael11.workers.dev` (compatível com o iPad 1), depois o Worker HTTPS e o Render `https://luna-cloud-1sta.onrender.com`. O primeiro que responder `{"ok":true}` é salvo em `NSUserDefaults` e usado no `POST /chat`.
+- **Indicador e reconexão:** o cabeçalho mostra **Conectando...**, **Conectado** ou **Servidor indisponível**; o envio só é liberado quando conectado. O app verifica a saúde a cada 20 segundos, ao voltar do segundo plano, e ao falhar uma mensagem ou o ping agenda reconexão automática com backoff de 3 a 30 segundos.
+- **Configuração manual (fallback):** a engrenagem abre a janela **Configurar Servidor** apenas quando você toca nela ou se nenhum endereço for descoberto. A URL manual fica salva em `NSUserDefaults` e tem prioridade sobre a detecção automática; se você colar a URL com `/chat` no final, o app remove o sufixo. Salvar com o campo vazio apaga a configuração manual e volta a detectar o servidor automaticamente.
 - As mensagens são enviadas por `POST /chat` com `{"mensagem":"..."}` (e `"imagem":"<base64>"` quando há foto) usando `NSURLConnection`.
 - **Anexar imagem:** o botão de clipe abre `UIImagePickerController` na galeria (em `UIPopoverController` no iPad). A foto é redimensionada para no máximo 512×512 px e comprimida em JPEG 0,5 em segundo plano; uma miniatura leve de até 150 px aparece na prévia acima do campo e no balão da conversa. O `NSData` grande é liberado logo após montar a requisição.
 - **Indicadores:** a linha de digitação mostra "Analisando imagem...", "Buscando dados..." ou "Luna está digitando..." conforme o envio, sem bloquear a interface.
 - **Fontes:** quando o servidor devolve `fontes`, o app mostra os títulos e links em uma mensagem de aviso abaixo da resposta (os links são texto copiável por leitura; não são clicáveis no app nativo).
-- O app abre já com uma saudação e mostra avisos no próprio chat em caso de erro de rede, servidor não configurado ou resposta inválida.
+- O app abre já com uma saudação, conecta-se sozinho e mostra avisos no próprio chat em caso de erro de rede ou resposta inválida, tentando reconectar automaticamente.
 
 O workflow `.github/workflows/build-ipa.yml` instala Theos, o toolchain iOS e o SDK `iPhoneOS7.1.sdk` em um runner Linux, compila com `ARCHS := armv7`, gera o pacote e publica o arquivo **`LunaIA.ipa`** como artefato do GitHub Actions (aba **Actions → Build iOS IPA → Artifacts**).
 
@@ -207,7 +211,7 @@ node ponte-ipad.js
 # para trocar: TARGET_URL=https://outro-app.onrender.com node ponte-ipad.js
 ```
 
-Ela escuta em `http://0.0.0.0:8080` e imprime o endereço local para colocar no botão **Configurar Servidor** do app (sem `/chat`, ex.: `http://192.168.18.12:8080`). O PC e o iPad precisam estar na mesma rede Wi-Fi e o Node.js precisa ser permitido no firewall do Windows (rede privada). Sem argumento, o destino padrão é `https://luna-cloud-1sta.onrender.com`.
+Ela escuta em `http://0.0.0.0:8080` e imprime o endereço local para colocar no botão **Configurar Servidor** do app (sem `/chat`, ex.: `http://192.168.18.12:8080`). O app conecta sozinho ao Worker/Render por padrão; use a engrenagem apenas para trocar para a ponte local (e salve vazio depois para voltar à detecção automática). O PC e o iPad precisam estar na mesma rede Wi-Fi e o Node.js precisa ser permitido no firewall do Windows (rede privada). Sem argumento, o destino padrão é `https://luna-cloud-1sta.onrender.com`.
 
 **2. Na nuvem (sem PC ligado):** `cloudflare-worker.js` é um Cloudflare Worker pronto, configurado em `wrangler.toml` com o nome `luna-ipad`. Para publicar:
 
@@ -216,7 +220,7 @@ npx wrangler login
 npx wrangler deploy
 ```
 
-O Worker publicado fica em `http://luna-ipad.uendersonisrael11.workers.dev` (HTTP sem redirecionamento) e repassa as requisições para `https://luna-cloud-1sta.onrender.com`.
+O Worker publicado fica em `http://luna-ipad.uendersonisrael11.workers.dev` (HTTP sem redirecionamento) e repassa as requisições para `https://luna-cloud-1sta.onrender.com`. Essa é a primeira URL testada automaticamente pelo app nativo; se precisar mudar o Worker de conta ou nome, atualize `LunaAutoServerURLs` em `app-ios/Resources/Info.plist` e as constantes `kLunaDefaultWorker*`/`kLunaDefaultRenderURL` em `LunaChatViewController.m`.
 
 ### Hibernação do Render e respostas de emergência
 

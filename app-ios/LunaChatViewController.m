@@ -5,6 +5,11 @@
 #import <stdlib.h>
 
 static NSString * const kLunaServerURLKey = @"LunaServerURL";
+static NSString * const kLunaServerManualKey = @"LunaServerManual";
+static NSString * const kLunaAutoServerURLsKey = @"LunaAutoServerURLs";
+static NSString * const kLunaDefaultWorkerHTTPURL = @"http://luna-ipad.uendersonisrael11.workers.dev";
+static NSString * const kLunaDefaultWorkerHTTPSURL = @"https://luna-ipad.uendersonisrael11.workers.dev";
+static NSString * const kLunaDefaultRenderURL = @"https://luna-cloud-1sta.onrender.com";
 static NSString * const kLunaMessageCellIdentifier = @"LunaMessageCell";
 static NSString * const kLunaTypingCellIdentifier = @"LunaTypingCell";
 static NSInteger const kLunaConfigAlertTag = 1001;
@@ -34,11 +39,22 @@ static CGFloat const kLunaPreviewBarHeight = 56.0f;
 static CGFloat const kLunaPreviewThumbSize = 44.0f;
 static CGFloat const kLunaImageTextGap = 6.0f;
 
+static NSTimeInterval const kLunaPingTimeoutSeconds = 8.0;
+static NSTimeInterval const kLunaReconnectInitialDelay = 3.0;
+static NSTimeInterval const kLunaReconnectMaxDelay = 30.0;
+static NSTimeInterval const kLunaHealthCheckInterval = 20.0;
+
 typedef enum {
     LunaMessageRoleLuna = 0,
     LunaMessageRoleUser = 1,
     LunaMessageRoleNotice = 2
 } LunaMessageRole;
+
+typedef enum {
+    LunaConnectionStateChecking = 0,
+    LunaConnectionStateConnected = 1,
+    LunaConnectionStateUnavailable = 2
+} LunaConnectionState;
 
 static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     return [UIColor colorWithRed:(r / 255.0f) green:(g / 255.0f) blue:(b / 255.0f) alpha:1.0f];
@@ -581,6 +597,7 @@ static NSString *LunaBase64String(NSData *data) {
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIButton *composeButton;
 @property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UILabel *connectionLabel;
 @property (nonatomic, strong) UIButton *configButton;
 @property (nonatomic, strong) UIView *headerSeparator;
 
@@ -611,6 +628,15 @@ static NSString *LunaBase64String(NSData *data) {
 @property (nonatomic, copy) NSString *pendingConfigText;
 @property (nonatomic, copy) NSString *typingStatusText;
 
+@property (nonatomic, assign) LunaConnectionState connectionState;
+@property (nonatomic, copy) NSString *activeServerBaseURL;
+@property (nonatomic, assign) NSUInteger connectionGeneration;
+@property (nonatomic, assign) BOOL healthCheckInFlight;
+@property (nonatomic, strong) NSTimer *reconnectTimer;
+@property (nonatomic, strong) NSTimer *healthTimer;
+@property (nonatomic, assign) NSTimeInterval reconnectDelay;
+@property (nonatomic, assign) BOOL unavailableNoticeShown;
+
 @end
 
 @implementation LunaChatViewController
@@ -628,6 +654,8 @@ static NSString *LunaBase64String(NSData *data) {
     }
 
     self.view.backgroundColor = LunaBackgroundColor();
+    self.connectionState = LunaConnectionStateChecking;
+    self.reconnectDelay = kLunaReconnectInitialDelay;
     self.messages = [NSMutableArray arrayWithCapacity:32];
     [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
                                                      text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
@@ -655,6 +683,15 @@ static NSString *LunaBase64String(NSData *data) {
     self.titleLabel.textAlignment = NSTextAlignmentCenter;
     self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.headerView addSubview:self.titleLabel];
+
+    self.connectionLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.connectionLabel.backgroundColor = [UIColor clearColor];
+    self.connectionLabel.text = @"Conectando...";
+    self.connectionLabel.textColor = LunaMutedTextColor();
+    self.connectionLabel.font = [UIFont systemFontOfSize:11.5f];
+    self.connectionLabel.textAlignment = NSTextAlignmentCenter;
+    self.connectionLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    [self.headerView addSubview:self.connectionLabel];
 
     self.configButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.configButton.backgroundColor = [UIColor clearColor];
@@ -787,6 +824,10 @@ static NSString *LunaBase64String(NSData *data) {
     [center addObserver:self selector:@selector(keyboardWillChangeFrame:) name:UIKeyboardWillShowNotification object:nil];
     [center addObserver:self selector:@selector(keyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [center addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+    [center addObserver:self selector:@selector(applicationWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
+
+    [self startHealthTimer];
+    [self startAutomaticConnectionWithCheckingState:YES];
 }
 
 - (void)dealloc {
@@ -796,6 +837,11 @@ static NSString *LunaBase64String(NSData *data) {
     [activeConnection cancel];
     self.imagePopover.delegate = nil;
     self.imagePopover = nil;
+    [self.reconnectTimer invalidate];
+    self.reconnectTimer = nil;
+    [self.healthTimer invalidate];
+    self.healthTimer = nil;
+    self.connectionGeneration = self.connectionGeneration + 1;
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -846,7 +892,12 @@ static NSString *LunaBase64String(NSData *data) {
                                          headerButtonY,
                                          kLunaHeaderButtonSize,
                                          kLunaHeaderButtonSize);
-    self.titleLabel.frame = CGRectMake(60.0f, 0.0f, width - 120.0f, kLunaHeaderHeight);
+    CGFloat titleWidth = width - 120.0f;
+    if (titleWidth < 80.0f) {
+        titleWidth = 80.0f;
+    }
+    self.titleLabel.frame = CGRectMake(60.0f, 5.0f, titleWidth, 22.0f);
+    self.connectionLabel.frame = CGRectMake(60.0f, 26.0f, titleWidth, 17.0f);
 
     CGFloat composerBottom = height - self.keyboardOverlap;
     CGFloat previewHeight = (self.pendingImageData != nil) ? kLunaPreviewBarHeight : 0.0f;
@@ -990,9 +1041,69 @@ static NSString *LunaBase64String(NSData *data) {
     return text;
 }
 
+- (void)addServerCandidate:(NSString *)raw toList:(NSMutableArray *)list {
+    NSString *normalized = [self normalizedServerURLString:raw];
+    if (normalized == nil) {
+        return;
+    }
+    if ([list containsObject:normalized]) {
+        return;
+    }
+    [list addObject:normalized];
+}
+
+- (NSArray *)autoConfiguredServerURLs {
+    NSMutableArray *list = [NSMutableArray array];
+    id plistValue = [[NSBundle mainBundle] objectForInfoDictionaryKey:kLunaAutoServerURLsKey];
+    if ([plistValue isKindOfClass:[NSArray class]]) {
+        NSArray *entries = (NSArray *)plistValue;
+        for (NSUInteger i = 0; i < [entries count]; i += 1) {
+            id item = [entries objectAtIndex:i];
+            if ([item isKindOfClass:[NSString class]]) {
+                [self addServerCandidate:(NSString *)item toList:list];
+            }
+        }
+    }
+    // Fallback embutido: mesmo Worker configurado em wrangler.toml (nome luna-ipad)
+    // publicado na conta Cloudflare do projeto, mais o backend Render de destino.
+    [self addServerCandidate:kLunaDefaultWorkerHTTPURL toList:list];
+    [self addServerCandidate:kLunaDefaultWorkerHTTPSURL toList:list];
+    [self addServerCandidate:kLunaDefaultRenderURL toList:list];
+    return list;
+}
+
+- (NSArray *)serverCandidatesForDiscovery {
+    NSMutableArray *list = [NSMutableArray array];
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *stored = [defaults stringForKey:kLunaServerURLKey];
+    BOOL manual = [defaults boolForKey:kLunaServerManualKey];
+    [self addServerCandidate:stored toList:list];
+    if (!manual || [list count] == 0) {
+        NSArray *automatic = [self autoConfiguredServerURLs];
+        for (NSUInteger i = 0; i < [automatic count]; i += 1) {
+            [self addServerCandidate:[automatic objectAtIndex:i] toList:list];
+        }
+    }
+    return list;
+}
+
 - (NSString *)configuredServerBaseURL {
-    NSString *stored = [[NSUserDefaults standardUserDefaults] stringForKey:kLunaServerURLKey];
-    return [self normalizedServerURLString:stored];
+    if (self.activeServerBaseURL != nil) {
+        NSString *active = [self normalizedServerURLString:self.activeServerBaseURL];
+        if (active != nil) {
+            return active;
+        }
+    }
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *stored = [self normalizedServerURLString:[defaults stringForKey:kLunaServerURLKey]];
+    if (stored != nil) {
+        return stored;
+    }
+    NSArray *automatic = [self autoConfiguredServerURLs];
+    if ([automatic count] > 0) {
+        return [automatic objectAtIndex:0];
+    }
+    return nil;
 }
 
 - (void)showConfigAlertWithText:(NSString *)text message:(NSString *)message {
@@ -1005,7 +1116,7 @@ static NSString *LunaBase64String(NSData *data) {
     }
     NSString *alertMessage = message;
     if (alertMessage == nil) {
-        alertMessage = @"Informe a URL do seu servidor, por exemplo: http://luna-ipad.uendersonisrael11.workers.dev";
+        alertMessage = @"A Luna detecta o servidor automaticamente. Para usar uma ponte local ou outro endereço, informe a URL abaixo. Deixe o campo vazio para voltar à detecção automática.";
     }
 
     UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Configurar Servidor"
@@ -1019,7 +1130,7 @@ static NSString *LunaBase64String(NSData *data) {
     UITextField *field = [alert textFieldAtIndex:0];
     if (field != nil) {
         field.text = currentText;
-        field.placeholder = @"http://seu-servidor";
+        field.placeholder = @"http://luna-ipad.uendersonisrael11.workers.dev";
         field.keyboardType = UIKeyboardTypeURL;
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -1040,15 +1151,35 @@ static NSString *LunaBase64String(NSData *data) {
     }
     UITextField *field = [alertView textFieldAtIndex:0];
     NSString *raw = field != nil ? field.text : nil;
-    NSString *normalized = [self normalizedServerURLString:raw];
+    NSString *trimmed = (raw != nil) ? [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] : @"";
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
 
+    if ([trimmed length] == 0) {
+        // Campo vazio: limpa a configuração manual e volta a detectar o servidor automaticamente.
+        [defaults removeObjectForKey:kLunaServerURLKey];
+        [defaults removeObjectForKey:kLunaServerManualKey];
+        [defaults synchronize];
+        self.activeServerBaseURL = nil;
+        self.reconnectDelay = kLunaReconnectInitialDelay;
+        self.unavailableNoticeShown = NO;
+        [self startAutomaticConnectionWithCheckingState:YES];
+        return;
+    }
+
+    NSString *normalized = [self normalizedServerURLString:raw];
     if (normalized == nil) {
         self.pendingConfigText = raw != nil ? raw : @"";
         return;
     }
 
-    [[NSUserDefaults standardUserDefaults] setObject:normalized forKey:kLunaServerURLKey];
-    [[NSUserDefaults standardUserDefaults] synchronize];
+    [defaults setObject:normalized forKey:kLunaServerURLKey];
+    [defaults setBool:YES forKey:kLunaServerManualKey];
+    [defaults synchronize];
+
+    self.activeServerBaseURL = normalized;
+    self.reconnectDelay = kLunaReconnectInitialDelay;
+    self.unavailableNoticeShown = NO;
+    [self startAutomaticConnectionWithCheckingState:YES];
 }
 
 - (void)alertView:(UIAlertView *)alertView didDismissWithButtonIndex:(NSInteger)buttonIndex {
@@ -1057,6 +1188,276 @@ static NSString *LunaBase64String(NSData *data) {
         self.pendingConfigText = nil;
         [self showConfigAlertWithText:raw message:@"URL inválida. Informe algo como http://seu-servidor"];
     }
+}
+
+#pragma mark - Conexao automatica com o servidor
+
+- (void)applyConnectionState:(LunaConnectionState)state {
+    self.connectionState = state;
+    NSString *text = @"Conectando...";
+    UIColor *color = LunaMutedTextColor();
+    if (state == LunaConnectionStateConnected) {
+        text = @"Conectado";
+        color = LunaColor(123.0f, 216.0f, 143.0f);
+    } else if (state == LunaConnectionStateUnavailable) {
+        text = @"Servidor indisponível";
+        color = LunaColor(255.0f, 180.0f, 180.0f);
+    }
+    self.connectionLabel.text = text;
+    self.connectionLabel.textColor = color;
+    [self updateSendButtonState];
+}
+
+- (void)startHealthTimer {
+    if (self.healthTimer != nil) {
+        return;
+    }
+    self.healthTimer = [NSTimer scheduledTimerWithTimeInterval:kLunaHealthCheckInterval
+                                                        target:self
+                                                      selector:@selector(periodicHealthCheckFired)
+                                                      userInfo:nil
+                                                       repeats:YES];
+}
+
+- (void)cancelReconnectTimer {
+    if (self.reconnectTimer != nil) {
+        [self.reconnectTimer invalidate];
+        self.reconnectTimer = nil;
+    }
+}
+
+- (void)scheduleReconnectIfNeeded {
+    if (self.connectionState != LunaConnectionStateUnavailable) {
+        return;
+    }
+    if (self.reconnectTimer != nil) {
+        return;
+    }
+    NSTimeInterval delay = self.reconnectDelay;
+    if (delay < kLunaReconnectInitialDelay) {
+        delay = kLunaReconnectInitialDelay;
+    }
+    if (delay > kLunaReconnectMaxDelay) {
+        delay = kLunaReconnectMaxDelay;
+    }
+    self.reconnectTimer = [NSTimer scheduledTimerWithTimeInterval:delay
+                                                           target:self
+                                                         selector:@selector(reconnectTimerFired)
+                                                         userInfo:nil
+                                                          repeats:NO];
+    NSTimeInterval nextDelay = delay * 2.0;
+    if (nextDelay > kLunaReconnectMaxDelay) {
+        nextDelay = kLunaReconnectMaxDelay;
+    }
+    self.reconnectDelay = nextDelay;
+}
+
+- (void)reconnectTimerFired {
+    self.reconnectTimer = nil;
+    if (self.connectionState == LunaConnectionStateConnected) {
+        return;
+    }
+    [self startAutomaticConnectionWithCheckingState:NO];
+}
+
+- (void)periodicHealthCheckFired {
+    if (self.connectionState == LunaConnectionStateConnected) {
+        [self checkActiveServerHealth];
+    } else if (self.connectionState == LunaConnectionStateUnavailable) {
+        if (self.reconnectTimer == nil) {
+            [self scheduleReconnectIfNeeded];
+        }
+    }
+}
+
+- (void)applicationWillEnterForeground:(NSNotification *)notification {
+    self.connectionGeneration = self.connectionGeneration + 1;
+    self.healthCheckInFlight = NO;
+    if (self.connectionState == LunaConnectionStateConnected) {
+        [self checkActiveServerHealth];
+    } else {
+        BOOL showChecking = (self.connectionState == LunaConnectionStateChecking);
+        [self startAutomaticConnectionWithCheckingState:showChecking];
+    }
+}
+
+- (void)probeServerURL:(NSString *)baseURL completion:(void (^)(BOOL ok))completion {
+    if ([baseURL length] == 0) {
+        if (completion != nil) {
+            completion(NO);
+        }
+        return;
+    }
+    NSURL *url = [NSURL URLWithString:[baseURL stringByAppendingString:@"/ping"]];
+    if (url == nil) {
+        if (completion != nil) {
+            completion(NO);
+        }
+        return;
+    }
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                           cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                       timeoutInterval:kLunaPingTimeoutSeconds];
+    [request setHTTPMethod:@"GET"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"LunaIA/1.2" forHTTPHeaderField:@"User-Agent"];
+    __weak LunaChatViewController *weakSelf = self;
+    [NSURLConnection sendAsynchronousRequest:request
+                                       queue:[NSOperationQueue mainQueue]
+                           completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
+        LunaChatViewController *strongSelf = weakSelf;
+        if (strongSelf == nil) {
+            return;
+        }
+        BOOL ok = NO;
+        if (error == nil && [response isKindOfClass:[NSHTTPURLResponse class]] && [data length] > 0) {
+            NSInteger statusCode = [(NSHTTPURLResponse *)response statusCode];
+            if (statusCode >= 200 && statusCode < 300) {
+                NSError *parseError = nil;
+                id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseError];
+                if ([parsed isKindOfClass:[NSDictionary class]]) {
+                    id value = [(NSDictionary *)parsed objectForKey:@"ok"];
+                    if ([value isKindOfClass:[NSNumber class]] && [value boolValue]) {
+                        ok = YES;
+                    }
+                }
+            }
+        }
+        if (completion != nil) {
+            completion(ok);
+        }
+    }];
+}
+
+- (void)startAutomaticConnectionWithCheckingState:(BOOL)showChecking {
+    [self cancelReconnectTimer];
+    self.connectionGeneration = self.connectionGeneration + 1;
+    NSUInteger generation = self.connectionGeneration;
+    self.healthCheckInFlight = YES;
+    if (showChecking) {
+        [self applyConnectionState:LunaConnectionStateChecking];
+    }
+    NSArray *candidates = [self serverCandidatesForDiscovery];
+    if ([candidates count] == 0) {
+        [self markConnectionUnavailableWithGeneration:generation showNotice:YES];
+        return;
+    }
+    [self probeCandidates:candidates atIndex:0 generation:generation];
+}
+
+- (void)probeCandidates:(NSArray *)candidates atIndex:(NSUInteger)index generation:(NSUInteger)generation {
+    if (generation != self.connectionGeneration) {
+        return;
+    }
+    if (index >= [candidates count]) {
+        self.healthCheckInFlight = NO;
+        [self markConnectionUnavailableWithGeneration:generation showNotice:YES];
+        return;
+    }
+    NSString *baseURL = [candidates objectAtIndex:index];
+    __weak LunaChatViewController *weakSelf = self;
+    [self probeServerURL:baseURL completion:^(BOOL ok) {
+        LunaChatViewController *strongSelf = weakSelf;
+        if (strongSelf == nil || generation != strongSelf.connectionGeneration) {
+            return;
+        }
+        if (ok) {
+            strongSelf.healthCheckInFlight = NO;
+            [strongSelf activateServerBaseURL:baseURL];
+            return;
+        }
+        [strongSelf probeCandidates:candidates atIndex:index + 1 generation:generation];
+    }];
+}
+
+- (void)activateServerBaseURL:(NSString *)baseURL {
+    NSString *normalized = [self normalizedServerURLString:baseURL];
+    if (normalized == nil) {
+        return;
+    }
+    self.activeServerBaseURL = normalized;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    NSString *stored = [defaults stringForKey:kLunaServerURLKey];
+    BOOL manual = [defaults boolForKey:kLunaServerManualKey];
+    if (!manual || stored == nil || ![stored isEqualToString:normalized]) {
+        [defaults setObject:normalized forKey:kLunaServerURLKey];
+        if (!manual) {
+            [defaults setBool:NO forKey:kLunaServerManualKey];
+        }
+        [defaults synchronize];
+    }
+    self.reconnectDelay = kLunaReconnectInitialDelay;
+    self.unavailableNoticeShown = NO;
+    [self cancelReconnectTimer];
+    [self applyConnectionState:LunaConnectionStateConnected];
+}
+
+- (void)markConnectionUnavailableWithGeneration:(NSUInteger)generation showNotice:(BOOL)showNotice {
+    if (generation != self.connectionGeneration) {
+        return;
+    }
+    self.healthCheckInFlight = NO;
+    [self applyConnectionState:LunaConnectionStateUnavailable];
+    if (showNotice && !self.unavailableNoticeShown) {
+        self.unavailableNoticeShown = YES;
+        [self addNoticeOnce:@"Não foi possível conectar ao servidor. Verifique a internet do iPad ou toque na engrenagem para configurar o servidor manualmente. Tentando reconectar automaticamente..."];
+    }
+    [self scheduleReconnectIfNeeded];
+}
+
+- (void)checkActiveServerHealth {
+    if (self.healthCheckInFlight || self.sending) {
+        return;
+    }
+    NSString *baseURL = [self configuredServerBaseURL];
+    if (baseURL == nil) {
+        [self startAutomaticConnectionWithCheckingState:NO];
+        return;
+    }
+    self.connectionGeneration = self.connectionGeneration + 1;
+    NSUInteger generation = self.connectionGeneration;
+    self.healthCheckInFlight = YES;
+    __weak LunaChatViewController *weakSelf = self;
+    [self probeServerURL:baseURL completion:^(BOOL ok) {
+        LunaChatViewController *strongSelf = weakSelf;
+        if (strongSelf == nil || generation != strongSelf.connectionGeneration) {
+            return;
+        }
+        strongSelf.healthCheckInFlight = NO;
+        if (ok) {
+            if (strongSelf.connectionState != LunaConnectionStateConnected) {
+                [strongSelf activateServerBaseURL:baseURL];
+            }
+        } else {
+            [strongSelf markConnectionUnavailableWithGeneration:generation showNotice:YES];
+        }
+    }];
+}
+
+- (void)handleTransportFailure {
+    if (self.connectionState == LunaConnectionStateConnected || self.connectionState == LunaConnectionStateChecking) {
+        self.unavailableNoticeShown = YES;
+        [self applyConnectionState:LunaConnectionStateUnavailable];
+    }
+    [self scheduleReconnectIfNeeded];
+}
+
+- (void)confirmActiveServerReachable {
+    if (self.connectionState == LunaConnectionStateConnected) {
+        return;
+    }
+    self.reconnectDelay = kLunaReconnectInitialDelay;
+    self.unavailableNoticeShown = NO;
+    [self cancelReconnectTimer];
+    [self applyConnectionState:LunaConnectionStateConnected];
+}
+
+- (void)addNoticeOnce:(NSString *)text {
+    LunaMessage *last = [self.messages lastObject];
+    if (last != nil && last.role == LunaMessageRoleNotice && [last.text isEqualToString:text]) {
+        return;
+    }
+    [self addMessageWithRole:LunaMessageRoleNotice text:text];
 }
 
 #pragma mark - Tabela de mensagens
@@ -1311,7 +1712,8 @@ static NSString *LunaBase64String(NSData *data) {
 - (void)updateSendButtonState {
     NSString *text = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     BOOL hasImage = (self.pendingImageData != nil);
-    BOOL canSend = (([text length] > 0) || hasImage) && !self.sending;
+    BOOL connected = (self.connectionState == LunaConnectionStateConnected);
+    BOOL canSend = (([text length] > 0) || hasImage) && !self.sending && connected;
     self.sendButton.enabled = canSend;
     self.sendButton.alpha = canSend ? 1.0f : 0.35f;
     self.attachButton.enabled = !self.sending;
@@ -1394,10 +1796,20 @@ static NSString *LunaBase64String(NSData *data) {
         return;
     }
 
+    if (self.connectionState == LunaConnectionStateChecking) {
+        [self addNoticeOnce:@"Conectando ao servidor. Aguarde um instante e tente novamente."];
+        return;
+    }
+    if (self.connectionState == LunaConnectionStateUnavailable) {
+        [self addNoticeOnce:@"Servidor indisponível. Tentando reconectar automaticamente; toque na engrenagem para configurar outro endereço."];
+        [self startAutomaticConnectionWithCheckingState:NO];
+        return;
+    }
+
     NSString *baseURL = [self configuredServerBaseURL];
     if (baseURL == nil) {
         [self.view endEditing:YES];
-        [self showConfigAlertWithText:nil message:@"Configure a URL do servidor para enviar mensagens."];
+        [self showConfigAlertWithText:nil message:@"Não foi possível descobrir o servidor automaticamente. Informe a URL do servidor abaixo."];
         return;
     }
 
@@ -1434,7 +1846,7 @@ static NSString *LunaBase64String(NSData *data) {
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/1.1" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/1.2" forHTTPHeaderField:@"User-Agent"];
     [request setHTTPBody:body];
     body = nil;
 
@@ -1511,6 +1923,7 @@ static NSString *LunaBase64String(NSData *data) {
     }
 
     if (statusCode >= 200 && statusCode < 300 && [resposta length] > 0) {
+        [self confirmActiveServerReachable];
         [self addMessageWithRole:LunaMessageRoleLuna text:resposta];
         [self showSourcesIfAny:fontes];
         return;
@@ -1556,17 +1969,18 @@ static NSString *LunaBase64String(NSData *data) {
     }
     NSString *message = nil;
     if (code == NSURLErrorTimedOut) {
-        message = @"Tempo esgotado. O servidor pode estar iniciando; tente novamente.";
+        message = @"Tempo esgotado ao falar com o servidor. Tentando reconectar automaticamente...";
     } else if (code == NSURLErrorNotConnectedToInternet || code == NSURLErrorNetworkConnectionLost) {
-        message = @"Sem conexão com a internet. Verifique a rede do iPad e tente novamente.";
+        message = @"Sem conexão com a internet. Verifique a rede do iPad; tentando reconectar automaticamente...";
     } else if (code == NSURLErrorCannotFindHost || code == NSURLErrorCannotConnectToHost) {
-        message = @"Não foi possível conectar ao servidor. Verifique a URL configurada e a internet.";
+        message = @"Não foi possível conectar ao servidor. Tentando reconectar automaticamente; toque na engrenagem para configurar outro endereço.";
     } else if (code == NSURLErrorSecureConnectionFailed || code == NSURLErrorServerCertificateUntrusted || code == NSURLErrorServerCertificateHasBadDate || code == NSURLErrorServerCertificateNotYetValid || code == NSURLErrorServerCertificateHasUnknownRoot) {
         message = @"Falha na conexão segura. Verifique a URL (use https://) e a compatibilidade TLS do servidor.";
     } else {
-        message = @"Não foi possível conectar ao servidor. Verifique a URL configurada e tente novamente.";
+        message = @"Não foi possível conectar ao servidor. Tentando reconectar automaticamente; toque na engrenagem para configurar outro endereço.";
     }
     [self addMessageWithRole:LunaMessageRoleNotice text:message];
+    [self handleTransportFailure];
 }
 
 @end

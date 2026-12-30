@@ -235,6 +235,6 @@ server.listen(PORT, HOST, function serverListening() {
   } else {
     console.log('Nenhum IPv4 local encontrado; use http://SEU-IP-LOCAL:' + PORT);
   }
-  console.log('No app Luna IA: Configurar Servidor -> informe a URL acima (sem /chat).');
+  console.log('No app Luna IA: a conexão é automática; para usar esta ponte local, toque na engrenagem (Configurar Servidor) e informe a URL acima (sem /chat).');
   console.log('Pressione Ctrl+C para parar.');
 });

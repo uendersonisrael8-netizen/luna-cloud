@@ -12,6 +12,9 @@ body { font-family: Helvetica, Arial, sans-serif; font-size: 17px; line-height: 
 .topo { border-bottom: 1px solid #2c3442; padding: 8px 0 10px 0; margin-bottom: 12px; }
 h1 { font-size: 26px; margin: 0; }
 .topo p { margin: 2px 0 0 0; color: #aab4c3; font-size: 14px; }
+.conexao { margin: 4px 0 0 0; color: #aab4c3; font-size: 12px; }
+.conexao.conectado { color: #7bd88f; }
+.conexao.indisponivel { color: #ffb4b4; }
 #mensagens { min-height: 120px; margin-bottom: 14px; }
 .msg { margin: 0 0 10px 0; padding: 10px 12px; border-left: 4px solid #6ea8ff; background-color: #1a2230; color: #f1f4f8; word-wrap: break-word; }
 .msg.usuario { border-left-color: #7bd88f; background-color: #1d2a22; }
@@ -40,6 +43,7 @@ h1 { font-size: 26px; margin: 0; }
   <div class="topo">
     <h1>Luna</h1>
     <p>Assistente rápida e direta</p>
+    <div class="conexao" id="conexao">Conectando...</div>
   </div>
   <div id="mensagens">
     <div class="msg luna">Olá! Eu sou a Luna. Como posso ajudar?</div>
@@ -69,6 +73,10 @@ h1 { font-size: 26px; margin: 0; }
   var TAMANHO_MAX_ARQUIVO = 12 * 1024 * 1024;
   var LIMITE_TEMPO_MS = 75000;
   var MAX_FONTES = 5;
+  var TIMEOUT_PING_MS = 10000;
+  var INTERVALO_CONEXAO_MS = 25000;
+  var RECONEXAO_INICIAL_MS = 5000;
+  var RECONEXAO_MAX_MS = 30000;
   var PADRAO_TEMPO_REAL = /(clima|previs|temperatura|chuva|chover|chove|umidade|vento|meteorolog|tempo (em|hoje|agora|no|na|para|de|da|do)|not[ií]cia|not[ií]cias|manchete|jornal|\bhoje\b|\bagora\b|atualmente|\batual\b|\batuais\b|recente|\bultim[oa]s?\b|lan[cç]amento|lan[cç]ou|lan[cç]ar|vers[aã]o|atualiza[cç][aã]o|pre[cç]o|cota[cç][aã]o|d[oó]lar|euro|bitcoin|bolsa|a[cç][oõ]es|placar|\bjogo|resultado|campeonato|elei[cç][aã]o|pesquis|procurar|\bbuscar\b|internet|quem ganhou|estreia|streaming|dispon[ií]vel|infla[cç][aã]o|20(2[5-9]))/i;
 
   var formulario = document.getElementById('formulario');
@@ -82,9 +90,123 @@ h1 { font-size: 26px; margin: 0; }
   var atividade = document.getElementById('atividade');
   var anexo = document.getElementById('anexo');
   var anexoMini = document.getElementById('anexoMini');
+  var conexao = document.getElementById('conexao');
+  var estadoConexao = 'verificando';
+  var verificandoConexao = false;
+  var timerReconexao = null;
+  var tentativasReconexao = 0;
   var ocupado = false;
   var imagemPendente = null;
   var processandoImagem = false;
+
+  function atualizarConexao(estado) {
+    estadoConexao = estado;
+    if (!conexao) {
+      return;
+    }
+    conexao.className = 'conexao';
+    conexao.innerHTML = '';
+    if (estado === 'conectado') {
+      conexao.className = 'conexao conectado';
+      conexao.appendChild(document.createTextNode('Conectado'));
+    } else if (estado === 'indisponivel') {
+      conexao.className = 'conexao indisponivel';
+      conexao.appendChild(document.createTextNode('Servidor indisponível'));
+    } else {
+      conexao.appendChild(document.createTextNode('Conectando...'));
+    }
+  }
+
+  function marcarConexaoConectada() {
+    tentativasReconexao = 0;
+    if (timerReconexao) {
+      clearTimeout(timerReconexao);
+      timerReconexao = null;
+    }
+    atualizarConexao('conectado');
+  }
+
+  function agendarReconexaoConexao() {
+    var atraso;
+    if (timerReconexao) {
+      return;
+    }
+    atraso = RECONEXAO_INICIAL_MS * Math.pow(2, tentativasReconexao);
+    if (atraso > RECONEXAO_MAX_MS) {
+      atraso = RECONEXAO_MAX_MS;
+    }
+    tentativasReconexao += 1;
+    timerReconexao = setTimeout(function () {
+      timerReconexao = null;
+      verificarConexao();
+    }, atraso);
+  }
+
+  function marcarConexaoIndisponivel() {
+    atualizarConexao('indisponivel');
+    agendarReconexaoConexao();
+  }
+
+  function verificarConexao() {
+    var xhr;
+    var temporizador;
+    var respondido = false;
+
+    if (verificandoConexao) {
+      return;
+    }
+    verificandoConexao = true;
+    xhr = window.XMLHttpRequest ? new XMLHttpRequest() : new ActiveXObject('Microsoft.XMLHTTP');
+
+    temporizador = setTimeout(function () {
+      if (respondido) {
+        return;
+      }
+      respondido = true;
+      try {
+        xhr.abort();
+      } catch (ignorado) {}
+      verificandoConexao = false;
+      marcarConexaoIndisponivel();
+    }, TIMEOUT_PING_MS);
+
+    xhr.onreadystatechange = function () {
+      var dados;
+      var ok = false;
+      if (xhr.readyState !== 4 || respondido) {
+        return;
+      }
+      respondido = true;
+      clearTimeout(temporizador);
+      verificandoConexao = false;
+      if (xhr.status === 200) {
+        try {
+          dados = JSON.parse(xhr.responseText);
+        } catch (erro) {
+          dados = null;
+        }
+        if (dados && dados.ok === true) {
+          ok = true;
+        }
+      }
+      if (ok) {
+        marcarConexaoConectada();
+      } else {
+        marcarConexaoIndisponivel();
+      }
+    };
+
+    try {
+      xhr.open('GET', '/ping?t=' + (new Date().getTime()), true);
+      xhr.setRequestHeader('Cache-Control', 'no-cache');
+      xhr.send(null);
+    } catch (erroEnvio) {
+      respondido = true;
+      clearTimeout(temporizador);
+      verificandoConexao = false;
+      marcarConexaoIndisponivel();
+    }
+  }
 
   function rolarParaFim() {
     var altura = document.body.scrollHeight;
@@ -393,6 +515,7 @@ h1 { font-size: 26px; margin: 0; }
       definirOcupado(false);
       definirAtividade('');
       definirStatus('A Luna demorou para responder. Tente novamente.');
+      marcarConexaoIndisponivel();
       rolarParaFim();
     }, LIMITE_TEMPO_MS);
 
@@ -416,6 +539,7 @@ h1 { font-size: 26px; margin: 0; }
           dados = null;
         }
         if (dados && typeof dados.resposta === 'string' && dados.resposta !== '') {
+          marcarConexaoConectada();
           bloco = adicionarMensagem(dados.resposta, 'luna');
           adicionarFontes(bloco, dados.fontes);
           rolarParaFim();
@@ -436,6 +560,9 @@ h1 { font-size: 26px; margin: 0; }
         } catch (erro2) {}
       }
       definirStatus(mensagem);
+      if (xhr.status === 0 || xhr.status === 502 || xhr.status === 503 || xhr.status === 504) {
+        marcarConexaoIndisponivel();
+      }
       rolarParaFim();
     };
 
@@ -451,6 +578,7 @@ h1 { font-size: 26px; margin: 0; }
       definirOcupado(false);
       definirAtividade('');
       definirStatus('Não consegui enviar a mensagem. Tente novamente.');
+      marcarConexaoIndisponivel();
     }
   }
 
@@ -477,6 +605,12 @@ h1 { font-size: 26px; margin: 0; }
   botaoLimpar.onclick = function () {
     window.location.href = '/?novo=1';
   };
+
+  verificarConexao();
+  setInterval(verificarConexao, INTERVALO_CONEXAO_MS);
+  window.onfocus = verificarConexao;
+  window.ononline = verificarConexao;
+  window.onoffline = marcarConexaoIndisponivel;
 }());
 </script>
 </body>

@@ -24,11 +24,11 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.2</string>
+	<string>1.3</string>
 	<key>CFBundleSignature</key>
 	<string>????</string>
 	<key>CFBundleVersion</key>
-	<string>3</string>
+	<string>4</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>LunaAutoServerURLs</key>
@@ -39,6 +39,8 @@
 	</array>
 	<key>MinimumOSVersion</key>
 	<string>5.1</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>O microfone é usado para conversar por voz com a Luna.</string>
 	<key>NSPhotoLibraryUsageDescription</key>
 	<string>A galeria de fotos é usada para escolher imagens e enviar para a Luna.</string>
 	<key>UIDeviceFamily</key>

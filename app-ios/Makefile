@@ -7,8 +7,8 @@ include $(THEOS)/makefiles/common.mk
 
 APPLICATION_NAME = LunaIA
 
-LunaIA_FILES = main.m LunaAppDelegate.m LunaChatViewController.m
-LunaIA_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore
+LunaIA_FILES = main.m LunaAppDelegate.m LunaChatViewController.m LunaVoiceSocket.m LunaVoiceClient.m
+LunaIA_FRAMEWORKS = UIKit Foundation CoreGraphics QuartzCore AudioToolbox AVFoundation
 LunaIA_CFLAGS = -fobjc-arc -Wall
 
 include $(THEOS_MAKE_PATH)/application.mk

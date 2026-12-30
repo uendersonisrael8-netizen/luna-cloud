@@ -2,12 +2,13 @@
 
 API ponte para o Gemini + página de chat ultraleve, feita para rodar de graça no Render.com e abrir no Safari de iPads antigos (iOS 5 / iOS 7, 256 MB de RAM).
 
-- **Backend:** Node.js 22+, Express, dotenv, `sharp` (processamento de imagens no servidor) e `@google/genai`.
+- **Backend:** Node.js 22+, Express, dotenv, `sharp` (processamento de imagens no servidor), `ws` (WebSocket do modo de voz) e `@google/genai`.
 - **Frontend:** um único HTML com CSS simples e JavaScript ES5 (`XMLHttpRequest`, `FileReader` e canvas), sem bibliotecas, imagens ou fontes externas.
 - **Visão:** aceita imagens JPEG, PNG, WebP ou GIF (até 4 MB), redimensiona para no máximo 512×512 px no servidor e envia ao Gemini como conteúdo multimodal (objetos, animais, pessoas, ambientes, OCR, screenshots, documentos e gráficos).
 - **Tempo real:** injeta data/hora no fuso de Brasília no prompt; tenta a ferramenta oficial `google_search` do Gemini e, se ela falhar ou estiver sem cota, usa ferramentas locais com Open-Meteo (clima), Bing RSS, Wikipédia e Google Notícias, devolvendo também a lista de `fontes`.
 - **Contexto:** cada sessão guarda as últimas **10 mensagens** (5 perguntas + 5 respostas) em memória. Imagens não ficam guardadas em base64 no histórico; apenas o texto da conversa.
-- **Modelo:** `gemini-3.5-flash-lite` com raciocínio mínimo (rápido e adequado ao plano gratuito). O `gemini-2.5-flash` não está mais disponível para novas chaves (a API retorna HTTP 404 e recomenda o `gemini-3.5-flash-lite`).
+- **Modelo (texto):** `gemini-3.5-flash-lite` com raciocínio mínimo (rápido e adequado ao plano gratuito). O `gemini-2.5-flash` não está mais disponível para novas chaves (a API retorna HTTP 404 e recomenda o `gemini-3.5-flash-lite`).
+- **Modo de voz:** Gemini Live API oficial (`BidiGenerateContent`, API `v1beta`), modelo `gemini-live-1`, voz `Kore` em `pt-BR`, áudio nativo do Google (entrada PCM 16-bit 16 kHz mono, saída PCM 16-bit 24 kHz mono), com transcrições, interrupção (barge-in) e retomada de sessão. Nenhum serviço externo de STT/TTS é usado.
 
 ## Estrutura
 
@@ -20,7 +21,9 @@ luna-cloud/
     control                  metadados do pacote
     main.m                   ponto de entrada
     LunaAppDelegate.*        janela e inicialização
-    LunaChatViewController.* tela de chat e configuração do servidor
+    LunaChatViewController.* tela de chat, configuração do servidor e modo de voz
+    LunaVoiceClient.*        captura/reprodução PCM (AudioQueue) e protocolo de voz
+    LunaVoiceSocket.*        cliente WebSocket (RFC 6455) em NSStream/CFStream
     Resources/Info.plist     configurações do app (sem Storyboards)
     Resources/Icon-*.png     ícones do app
   .github/workflows/build-ipa.yml  gera o artefato LunaIA.ipa no GitHub Actions
@@ -110,6 +113,18 @@ curl -X POST http://localhost:3000/chat \
 - O histórico da conversa permanece na tela e no servidor durante a sessão; "Nova conversa" abre `/?novo=1` e reinicia o cookie de sessão.
 - **Conexão automática:** ao abrir, o web app consulta `GET /ping` na mesma origem e mostra no topo o indicador **Conectando...**, **Conectado** ou **Servidor indisponível**. A verificação se repete a cada 25 segundos (e ao voltar o foco ou a internet), com reconexão automática em backoff de 5 a 30 segundos em caso de falha; uma resposta válida de `/chat` também confirma a conexão.
 
+### Modo de voz (`GET /voice` — WebSocket)
+
+O botão preto circular com microfone ao lado do campo inicia a conversa por voz. O cliente abre um WebSocket em `/voice` (no mesmo servidor HTTP) e troca mensagens JSON; o servidor conecta à Gemini Live API usando a chave `GEMINI_API_KEY` apenas no backend (nunca no frontend):
+
+- Cliente → servidor: `{"type":"audio","data":"<base64 PCM16 16 kHz mono>"}`, `{"type":"stop"}` (também aceita `text` e `audio_stream_end`).
+- Servidor → cliente: `ready`, `audio` (base64 PCM16 24 kHz mono), `input_transcript` (incremental), `output_transcript` (incremental), `interrupted`, `turn_complete`, `resumption` (handle), `go_away`, `reconnecting`, `notice`, `error`, `closed`.
+- `?resume=<handle>` na URL ou o handle guardado no servidor permite retomar a sessão após queda; o servidor também reconecta sozinho até 2 vezes e o cliente reconecta com backoff curto.
+- Limites de proteção: até 20 sessões simultâneas no servidor, 2 por IP, 12 início por minuto por IP, 10 minutos por conversa, 256 KB por mensagem e heartbeat ping/pong. Ao encerrar ou sair, o socket e a sessão Gemini são fechados.
+- A conversa por voz usa a personalidade da Luna e os trechos recentes do chat de texto como contexto; não há ferramentas de busca por voz (a Luna avisa e sugere perguntar por texto).
+- **Safari iOS 7 / iPad 1:** esse Safari não oferece `getUserMedia` nem Web Audio para captura de microfone em páginas web. O botão de voz detecta a falta de suporte e mostra uma explicação honesta, mantendo o chat por texto intacto. No iPad 1, a voz real funciona pelo app nativo (`app-ios`), que captura e reproduz PCM com AudioQueue e fala WebSocket próprio (NSStream/CFStream).
+- O `cloudflare-worker.js` também encaminha o upgrade WebSocket de `/voice` para o Render (`fetch` com `Upgrade: websocket` e `response.webSocket`), mantendo o HTTP atual intacto.
+
 ### Outras rotas
 
 - `GET /` — interface do chat.
@@ -169,6 +184,7 @@ Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema cost
 - Conexão automática testada com `/ping` real (Render e Worker) e com o HTML validado como ES5; o app nativo foi compilado no GitHub Actions (build do IPA) e a descoberta de URL usa os endereços reais publicados do Worker e do Render.
 - A ferramenta `google_search` do Gemini retornou HTTP 429 (cota do plano gratuito da chave usada) durante os testes; o servidor detecta, pausa a tentativa por 10 minutos e usa o fallback local. Quando a cota do Google Search estiver disponível, ela é usada automaticamente.
 - O Safari do iOS 7 e o iPad 1 físico não foram testados diretamente nesta máquina (Windows). O HTML foi validado como ES5 e usa apenas APIs suportadas pelo Safari iOS 7 (`XMLHttpRequest`, `FileReader`, canvas, `JSON`); recomenda-se um teste final no aparelho com o IPA gerado pelo GitHub Actions.
+- Modo de voz: o proxy `/voice` foi testado localmente de ponta a ponta (conexão Live real com `gemini-live-1`, resposta em áudio PCM, transcrição em pt-BR e encerramento limpo). A captura real de microfone no navegador e no iPad físico, o barge-in com áudio real e o proxy WebSocket do Worker em produção dependem de teste no aparelho/rede real; o Safari iOS 7 não tem captura de microfone via web (use o app nativo).
 - No app nativo, as fontes são exibidas como texto (títulos e URLs) em uma mensagem de aviso; não há links clicáveis nem seleção de texto no iOS 7. No web app os links são clicáveis.
 - O app nativo envia as requisições sem cookie de sessão, então usa a sessão anônima do servidor (comportamento já existente); o botão "+" limpa apenas a conversa local.
 - O plano gratuito do Render hiberna e apaga o histórico em memória; a primeira resposta após acordar pode demorar até cerca de 1 minuto.
@@ -177,7 +193,8 @@ Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema cost
 
 O projeto `app-ios/` é um app Objective-C puro feito com [Theos](https://theos.dev), sem Storyboards e sem dependências externas, voltado ao iPad 1 (ARMv7, iOS 5.1.1 ou iOS 7):
 
-- Interface escura e simples: área de conversa, campo de texto, botão **Enviar**, botão de anexo (clipe 📎) dentro da pílula de texto e botão **Configurar Servidor** (engrenagem) no topo.
+- Interface escura e simples: área de conversa, campo de texto, botão **Enviar**, botão de anexo (clipe 📎) dentro da pílula de texto, botão **Configurar Servidor** (engrenagem) no topo e **botão preto circular com microfone** ao lado do campo.
+- **Modo de voz nativo:** o botão de microfone pede permissão (quando o sistema exige), captura PCM 16 kHz mono via AudioQueue, envia pelo WebSocket `/voice` e reproduz o áudio PCM 24 kHz da Luna; um painel acima do campo mostra a transcrição em tempo real e o botão **Encerrar**. Interrupções (barge-in) limpam a fila de reprodução, e a conversa para ao ir para segundo plano ou tocar em "+". Em aparelhos sem permissão de microfone, o app explica e mantém o chat por texto.
 - **Conexão automática:** ao abrir, o app testa `GET /ping` nos endereços reais configurados em `Info.plist` (`LunaAutoServerURLs`) e no fallback embutido — primeiro o Worker HTTP `http://luna-ipad.uendersonisrael11.workers.dev` (compatível com o iPad 1), depois o Worker HTTPS e o Render `https://luna-cloud-1sta.onrender.com`. O primeiro que responder `{"ok":true}` é salvo em `NSUserDefaults` e usado no `POST /chat`.
 - **Indicador e reconexão:** o cabeçalho mostra **Conectando...**, **Conectado** ou **Servidor indisponível**; o envio só é liberado quando conectado. O app verifica a saúde a cada 20 segundos, ao voltar do segundo plano, e ao falhar uma mensagem ou o ping agenda reconexão automática com backoff de 3 a 30 segundos.
 - **Configuração manual (fallback):** a engrenagem abre a janela **Configurar Servidor** apenas quando você toca nela ou se nenhum endereço for descoberto. A URL manual fica salva em `NSUserDefaults` e tem prioridade sobre a detecção automática; se você colar a URL com `/chat` no final, o app remove o sufixo. Salvar com o campo vazio apaga a configuração manual e volta a detectar o servidor automaticamente.

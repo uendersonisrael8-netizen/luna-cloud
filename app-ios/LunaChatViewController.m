@@ -1,4 +1,5 @@
 #import "LunaChatViewController.h"
+#import "LunaVoiceClient.h"
 #import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #import <math.h>
@@ -43,6 +44,10 @@ static NSTimeInterval const kLunaPingTimeoutSeconds = 8.0;
 static NSTimeInterval const kLunaReconnectInitialDelay = 3.0;
 static NSTimeInterval const kLunaReconnectMaxDelay = 30.0;
 static NSTimeInterval const kLunaHealthCheckInterval = 20.0;
+
+static CGFloat const kLunaMicButtonSize = 40.0f;
+static CGFloat const kLunaMicButtonGap = 8.0f;
+static CGFloat const kLunaVoicePanelHeight = 68.0f;
 
 typedef enum {
     LunaMessageRoleLuna = 0,
@@ -275,6 +280,45 @@ static NSString *LunaBase64String(NSData *data) {
                                                encoding:NSASCIIStringEncoding];
     free(output);
     return encoded;
+}
+
+static UIImage *LunaMicrophoneIconImage(CGFloat size) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 0.0f);
+    [[UIColor whiteColor] setFill];
+    [[UIColor whiteColor] setStroke];
+    CGContextRef context = UIGraphicsGetCurrentContext();
+    CGContextSetLineWidth(context, MAX(1.6f, size * 0.085f));
+    CGContextSetLineCap(context, kCGLineCapRound);
+    UIBezierPath *capsule = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(size * 0.37f, size * 0.15f, size * 0.26f, size * 0.44f)
+                                                           cornerRadius:size * 0.13f];
+    [capsule fill];
+    UIBezierPath *arc = [UIBezierPath bezierPath];
+    [arc addArcWithCenter:CGPointMake(size * 0.5f, size * 0.44f)
+                   radius:size * 0.25f
+               startAngle:0.0f
+                 endAngle:(CGFloat)M_PI
+                clockwise:YES];
+    [arc stroke];
+    UIBezierPath *stem = [UIBezierPath bezierPath];
+    [stem moveToPoint:CGPointMake(size * 0.5f, size * 0.69f)];
+    [stem addLineToPoint:CGPointMake(size * 0.5f, size * 0.83f)];
+    [stem moveToPoint:CGPointMake(size * 0.35f, size * 0.85f)];
+    [stem addLineToPoint:CGPointMake(size * 0.65f, size * 0.85f)];
+    [stem stroke];
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return image;
+}
+
+static UIImage *LunaStopIconImage(CGFloat size) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 0.0f);
+    [[UIColor whiteColor] setFill];
+    UIBezierPath *square = [UIBezierPath bezierPathWithRoundedRect:CGRectMake(size * 0.28f, size * 0.28f, size * 0.44f, size * 0.44f)
+                                                          cornerRadius:3.0f];
+    [square fill];
+    UIImage *image = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return image;
 }
 
 #pragma mark - Modelo e celulas
@@ -592,7 +636,7 @@ static NSString *LunaBase64String(NSData *data) {
 
 #pragma mark - Controlador
 
-@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverControllerDelegate>
+@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverControllerDelegate, LunaVoiceClientDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIButton *composeButton;
@@ -637,6 +681,17 @@ static NSString *LunaBase64String(NSData *data) {
 @property (nonatomic, assign) NSTimeInterval reconnectDelay;
 @property (nonatomic, assign) BOOL unavailableNoticeShown;
 
+@property (nonatomic, strong) UIButton *microphoneButton;
+@property (nonatomic, strong) UIView *voicePanelView;
+@property (nonatomic, strong) UILabel *voiceTranscriptLabel;
+@property (nonatomic, strong) UIButton *voiceEndButton;
+@property (nonatomic, strong) LunaVoiceClient *voiceClient;
+@property (nonatomic, assign) BOOL voiceActive;
+@property (nonatomic, copy) NSString *voiceStatusText;
+@property (nonatomic, copy) NSString *voiceUserText;
+@property (nonatomic, copy) NSString *voiceLunaText;
+@property (nonatomic, strong) NSMutableArray *voiceHistory;
+
 @end
 
 @implementation LunaChatViewController
@@ -656,6 +711,7 @@ static NSString *LunaBase64String(NSData *data) {
     self.view.backgroundColor = LunaBackgroundColor();
     self.connectionState = LunaConnectionStateChecking;
     self.reconnectDelay = kLunaReconnectInitialDelay;
+    self.voiceHistory = [NSMutableArray array];
     self.messages = [NSMutableArray arrayWithCapacity:32];
     [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
                                                      text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
@@ -784,6 +840,42 @@ static NSString *LunaBase64String(NSData *data) {
     [self.sendButton addTarget:self action:@selector(sendButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.inputPillView addSubview:self.sendButton];
 
+    // Botao preto circular com microfone ao lado do campo (modo de voz)
+    self.microphoneButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.microphoneButton.backgroundColor = [UIColor blackColor];
+    self.microphoneButton.layer.cornerRadius = kLunaMicButtonSize / 2.0f;
+    self.microphoneButton.layer.borderWidth = 1.0f;
+    self.microphoneButton.layer.borderColor = [[UIColor blackColor] CGColor];
+    [self.microphoneButton setImage:LunaMicrophoneIconImage(20.0f) forState:UIControlStateNormal];
+    self.microphoneButton.accessibilityLabel = @"Conversar por voz";
+    [self.microphoneButton addTarget:self action:@selector(microphoneButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.composerView addSubview:self.microphoneButton];
+
+    // Painel de voz (transcricao em tempo real e botao de encerrar)
+    self.voicePanelView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.voicePanelView.backgroundColor = LunaColor(26.0f, 26.0f, 26.0f);
+    self.voicePanelView.hidden = YES;
+    [self.view addSubview:self.voicePanelView];
+
+    self.voiceTranscriptLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    self.voiceTranscriptLabel.backgroundColor = [UIColor clearColor];
+    self.voiceTranscriptLabel.textColor = LunaTextColor();
+    self.voiceTranscriptLabel.font = [UIFont systemFontOfSize:13.0f];
+    self.voiceTranscriptLabel.numberOfLines = 3;
+    self.voiceTranscriptLabel.lineBreakMode = NSLineBreakByTruncatingHead;
+    [self.voicePanelView addSubview:self.voiceTranscriptLabel];
+
+    self.voiceEndButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.voiceEndButton.backgroundColor = LunaColor(143.0f, 47.0f, 47.0f);
+    self.voiceEndButton.layer.cornerRadius = 6.0f;
+    self.voiceEndButton.titleLabel.font = [UIFont boldSystemFontOfSize:12.5f];
+    [self.voiceEndButton setTitle:@"Encerrar" forState:UIControlStateNormal];
+    [self.voiceEndButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [self.voiceEndButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
+    self.voiceEndButton.accessibilityLabel = @"Encerrar conversa de voz";
+    [self.voiceEndButton addTarget:self action:@selector(endVoiceButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.voicePanelView addSubview:self.voiceEndButton];
+
     // Barra de previa da imagem anexada (acima do composer)
     self.attachmentBarView = [[UIView alloc] initWithFrame:CGRectZero];
     self.attachmentBarView.backgroundColor = LunaBackgroundColor();
@@ -825,6 +917,7 @@ static NSString *LunaBase64String(NSData *data) {
     [center addObserver:self selector:@selector(keyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [center addObserver:self selector:@selector(keyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
     [center addObserver:self selector:@selector(applicationWillEnterForeground:) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [center addObserver:self selector:@selector(applicationDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
 
     [self startHealthTimer];
     [self startAutomaticConnectionWithCheckingState:YES];
@@ -832,6 +925,9 @@ static NSString *LunaBase64String(NSData *data) {
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
+    self.voiceClient.delegate = nil;
+    [self.voiceClient stop];
+    self.voiceClient = nil;
     NSURLConnection *activeConnection = self.connection;
     self.connection = nil;
     [activeConnection cancel];
@@ -901,6 +997,7 @@ static NSString *LunaBase64String(NSData *data) {
 
     CGFloat composerBottom = height - self.keyboardOverlap;
     CGFloat previewHeight = (self.pendingImageData != nil) ? kLunaPreviewBarHeight : 0.0f;
+    CGFloat voicePanelHeight = self.voiceActive ? kLunaVoicePanelHeight : 0.0f;
     CGFloat composerY = composerBottom - kLunaComposerHeight;
     self.composerView.frame = CGRectMake(0.0f, composerY, width, kLunaComposerHeight);
     self.composerSeparator.frame = CGRectMake(0.0f, 0.0f, width, 1.0f);
@@ -926,13 +1023,42 @@ static NSString *LunaBase64String(NSData *data) {
                                                        28.0f);
     }
 
+    CGFloat voicePanelY = previewY - voicePanelHeight;
+    self.voicePanelView.frame = CGRectMake(0.0f, voicePanelY, width, voicePanelHeight);
+    self.voicePanelView.hidden = (voicePanelHeight <= 0.0f);
+    if (voicePanelHeight > 0.0f) {
+        CGFloat endWidth = 80.0f;
+        CGFloat endHeight = 32.0f;
+        CGFloat endX = width - kLunaSideMargin - endWidth;
+        if (endX < kLunaSideMargin) {
+            endX = kLunaSideMargin;
+        }
+        self.voiceEndButton.frame = CGRectMake(endX,
+                                               floorf((voicePanelHeight - endHeight) / 2.0f),
+                                               endWidth,
+                                               endHeight);
+        CGFloat labelWidth = endX - 10.0f - kLunaSideMargin;
+        if (labelWidth < 60.0f) {
+            labelWidth = 60.0f;
+        }
+        self.voiceTranscriptLabel.frame = CGRectMake(kLunaSideMargin, 6.0f, labelWidth, voicePanelHeight - 12.0f);
+    }
+
+    CGFloat micX = width - kLunaSideMargin - kLunaMicButtonSize;
+    if (micX < kLunaSideMargin) {
+        micX = kLunaSideMargin;
+    }
     CGFloat pillX = kLunaSideMargin;
-    CGFloat pillWidth = width - (2.0f * pillX);
+    CGFloat pillWidth = micX - kLunaMicButtonGap - pillX;
     if (pillWidth < kLunaPillHeight) {
         pillWidth = kLunaPillHeight;
     }
     CGFloat pillY = floorf((kLunaComposerHeight - kLunaPillHeight) / 2.0f);
     self.inputPillView.frame = CGRectMake(pillX, pillY, pillWidth, kLunaPillHeight);
+    self.microphoneButton.frame = CGRectMake(micX,
+                                             floorf((kLunaComposerHeight - kLunaMicButtonSize) / 2.0f),
+                                             kLunaMicButtonSize,
+                                             kLunaMicButtonSize);
 
     self.attachButton.frame = CGRectMake(4.0f,
                                          (kLunaPillHeight - kLunaAttachButtonSize) / 2.0f,
@@ -952,7 +1078,7 @@ static NSString *LunaBase64String(NSData *data) {
     self.inputField.frame = CGRectMake(fieldX, 0.0f, fieldWidth, kLunaPillHeight);
 
     CGFloat tableTop = kLunaHeaderHeight;
-    CGFloat tableBottom = (previewHeight > 0.0f) ? previewY : composerY;
+    CGFloat tableBottom = (voicePanelHeight > 0.0f) ? voicePanelY : ((previewHeight > 0.0f) ? previewY : composerY);
     CGFloat tableHeight = tableBottom - tableTop;
     if (tableHeight < 0.0f) {
         tableHeight = 0.0f;
@@ -1006,6 +1132,191 @@ static NSString *LunaBase64String(NSData *data) {
 - (void)keyboardWillHide:(NSNotification *)notification {
     self.keyboardOverlap = 0.0f;
     [self animateLayoutWithKeyboardInfo:[notification userInfo]];
+}
+
+#pragma mark - Modo de voz (Gemini Live API via backend /voice)
+
+- (void)refreshVoiceTranscript {
+    NSMutableArray *lines = [NSMutableArray array];
+    NSUInteger count = [self.voiceHistory count];
+    NSUInteger start = (count > 2) ? (count - 2) : 0;
+    for (NSUInteger i = start; i < count; i += 1) {
+        [lines addObject:[self.voiceHistory objectAtIndex:i]];
+    }
+    if ([self.voiceUserText length] > 0) {
+        [lines addObject:[@"Você: " stringByAppendingString:self.voiceUserText]];
+    }
+    if ([self.voiceLunaText length] > 0) {
+        [lines addObject:[@"Luna: " stringByAppendingString:self.voiceLunaText]];
+    }
+    if ([self.voiceStatusText length] > 0) {
+        [lines addObject:self.voiceStatusText];
+    }
+    if ([lines count] == 0) {
+        [lines addObject:@"Fale com a Luna pelo microfone."];
+    }
+    while ([lines count] > 3) {
+        [lines removeObjectAtIndex:0];
+    }
+    self.voiceTranscriptLabel.text = [lines componentsJoinedByString:@"\n"];
+}
+
+- (void)updateVoiceInterface {
+    BOOL active = self.voiceActive;
+    if (active) {
+        [self.microphoneButton setImage:LunaStopIconImage(20.0f) forState:UIControlStateNormal];
+        self.microphoneButton.backgroundColor = LunaColor(20.0f, 20.0f, 20.0f);
+        self.microphoneButton.layer.borderColor = [LunaColor(255.0f, 138.0f, 138.0f) CGColor];
+        self.microphoneButton.accessibilityLabel = @"Encerrar conversa de voz";
+    } else {
+        [self.microphoneButton setImage:LunaMicrophoneIconImage(20.0f) forState:UIControlStateNormal];
+        self.microphoneButton.backgroundColor = [UIColor blackColor];
+        self.microphoneButton.layer.borderColor = [[UIColor blackColor] CGColor];
+        self.microphoneButton.accessibilityLabel = @"Conversar por voz";
+    }
+    self.voicePanelView.hidden = !active;
+    [self refreshVoiceTranscript];
+    [self layoutInterface];
+    [self scrollToBottomAnimated:NO];
+}
+
+- (void)startVoiceConversation {
+    if (self.voiceActive) {
+        return;
+    }
+    if (self.connectionState == LunaConnectionStateUnavailable) {
+        [self addMessageWithRole:LunaMessageRoleNotice
+                            text:@"Servidor indisponível para o modo de voz. Verifique a conexão e tente novamente."];
+        return;
+    }
+    NSString *baseURL = [self configuredServerBaseURL];
+    if (baseURL == nil) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"Nenhum servidor configurado para o modo de voz."];
+        return;
+    }
+    [self.view endEditing:YES];
+    self.voiceActive = YES;
+    self.voiceStatusText = @"Conectando ao modo de voz...";
+    self.voiceUserText = @"";
+    self.voiceLunaText = @"";
+    [self.voiceHistory removeAllObjects];
+    [self updateVoiceInterface];
+    self.voiceClient = [[LunaVoiceClient alloc] initWithDelegate:self];
+    [self.voiceClient startWithBaseURL:baseURL];
+}
+
+- (void)endVoiceConversationWithMessage:(NSString *)message {
+    if (!self.voiceActive) {
+        return;
+    }
+    LunaVoiceClient *client = self.voiceClient;
+    self.voiceClient = nil;
+    client.delegate = nil;
+    [client stop];
+    self.voiceActive = NO;
+    self.voiceStatusText = @"";
+    self.voiceUserText = @"";
+    self.voiceLunaText = @"";
+    [self updateVoiceInterface];
+    if ([message length] > 0 && ![message isEqualToString:@"Conversa de voz encerrada."]) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:message];
+    }
+}
+
+- (void)microphoneButtonTapped {
+    if (self.voiceActive) {
+        [self endVoiceConversationWithMessage:@"Conversa de voz encerrada."];
+        return;
+    }
+    [self startVoiceConversation];
+}
+
+- (void)endVoiceButtonTapped {
+    [self endVoiceConversationWithMessage:@"Conversa de voz encerrada."];
+}
+
+- (void)voiceClientDidBecomeReady:(LunaVoiceClient *)client {
+    if (client != self.voiceClient || !self.voiceActive) {
+        return;
+    }
+    self.voiceStatusText = @"Ouvindo — fale com a Luna.";
+    [self refreshVoiceTranscript];
+}
+
+- (void)voiceClient:(LunaVoiceClient *)client didReceiveInputTranscript:(NSString *)text {
+    if (client != self.voiceClient || !self.voiceActive) {
+        return;
+    }
+    NSString *current = (self.voiceUserText != nil) ? self.voiceUserText : @"";
+    self.voiceUserText = [current stringByAppendingString:(text != nil ? text : @"")];
+    [self refreshVoiceTranscript];
+}
+
+- (void)voiceClient:(LunaVoiceClient *)client didReceiveOutputTranscript:(NSString *)text {
+    if (client != self.voiceClient || !self.voiceActive) {
+        return;
+    }
+    NSString *current = (self.voiceLunaText != nil) ? self.voiceLunaText : @"";
+    self.voiceLunaText = [current stringByAppendingString:(text != nil ? text : @"")];
+    [self refreshVoiceTranscript];
+}
+
+- (void)voiceClientDidInterrupt:(LunaVoiceClient *)client {
+    if (client != self.voiceClient || !self.voiceActive) {
+        return;
+    }
+    self.voiceLunaText = @"";
+    self.voiceStatusText = @"Ouvindo — fale com a Luna.";
+    [self refreshVoiceTranscript];
+}
+
+- (void)voiceClientDidCompleteTurn:(LunaVoiceClient *)client {
+    if (client != self.voiceClient || !self.voiceActive) {
+        return;
+    }
+    if ([self.voiceUserText length] > 0) {
+        [self.voiceHistory addObject:[@"Você: " stringByAppendingString:self.voiceUserText]];
+    }
+    if ([self.voiceLunaText length] > 0) {
+        [self.voiceHistory addObject:[@"Luna: " stringByAppendingString:self.voiceLunaText]];
+    }
+    while ([self.voiceHistory count] > 4) {
+        [self.voiceHistory removeObjectAtIndex:0];
+    }
+    self.voiceUserText = @"";
+    self.voiceLunaText = @"";
+    self.voiceStatusText = @"Ouvindo — fale com a Luna.";
+    [self refreshVoiceTranscript];
+}
+
+- (void)voiceClient:(LunaVoiceClient *)client didChangeStatus:(NSString *)status {
+    if (client != self.voiceClient || !self.voiceActive) {
+        return;
+    }
+    self.voiceStatusText = (status != nil) ? status : @"";
+    [self refreshVoiceTranscript];
+}
+
+- (void)voiceClient:(LunaVoiceClient *)client didStopWithMessage:(NSString *)message {
+    if (client != self.voiceClient) {
+        return;
+    }
+    client.delegate = nil;
+    self.voiceClient = nil;
+    self.voiceActive = NO;
+    self.voiceStatusText = @"";
+    self.voiceUserText = @"";
+    self.voiceLunaText = @"";
+    [self updateVoiceInterface];
+    if ([message length] > 0 && ![message isEqualToString:@"Conversa de voz encerrada."]) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:message];
+    }
+}
+
+- (void)applicationDidEnterBackground:(NSNotification *)notification {
+    if (self.voiceActive) {
+        [self endVoiceConversationWithMessage:nil];
+    }
 }
 
 #pragma mark - Configuracao do servidor
@@ -1300,7 +1611,7 @@ static NSString *LunaBase64String(NSData *data) {
                                                        timeoutInterval:kLunaPingTimeoutSeconds];
     [request setHTTPMethod:@"GET"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/1.2" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/1.3" forHTTPHeaderField:@"User-Agent"];
     __weak LunaChatViewController *weakSelf = self;
     [NSURLConnection sendAsynchronousRequest:request
                                        queue:[NSOperationQueue mainQueue]
@@ -1734,6 +2045,9 @@ static NSString *LunaBase64String(NSData *data) {
 
 - (void)composeButtonTapped {
     [self.view endEditing:YES];
+    if (self.voiceActive) {
+        [self endVoiceConversationWithMessage:nil];
+    }
     if (self.imagePopover != nil) {
         UIPopoverController *popover = self.imagePopover;
         self.imagePopover = nil;
@@ -1846,7 +2160,7 @@ static NSString *LunaBase64String(NSData *data) {
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/1.2" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/1.3" forHTTPHeaderField:@"User-Agent"];
     [request setHTTPBody:body];
     body = nil;
 

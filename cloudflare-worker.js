@@ -17,6 +17,8 @@
 const TARGET_URL = 'https://luna-cloud-1sta.onrender.com';
 const UPSTREAM_TIMEOUT_MS = 90000;
 const MENSAGEM_ACORDANDO = 'Estou acordando o servidor, mande sua mensagem novamente em 20 segundos!';
+const MENSAGEM_VOZ_INDISPONIVEL = 'O servidor de voz está indisponível agora. Tente novamente em instantes.';
+const WEBSOCKET_CONNECT_TIMEOUT_MS = 15000;
 
 const HOP_BY_HOP = new Set([
   'connection',
@@ -71,6 +73,121 @@ function montarCabecalhosResposta(upstreamHeaders, target) {
   return headers;
 }
 
+function fecharComSeguranca(ws, code, reason) {
+  if (!ws) return;
+  try {
+    const codigo = (typeof code === 'number' && code >= 1000 && code <= 4999 && code !== 1004 && code !== 1005 && code !== 1006 && code !== 1015)
+      ? code
+      : 1000;
+    const texto = typeof reason === 'string' ? reason.slice(0, 120) : '';
+    ws.close(codigo, texto);
+  } catch (error) {}
+}
+
+function responderVozIndisponivel(server) {
+  try {
+    server.send(JSON.stringify({ type: 'error', message: MENSAGEM_VOZ_INDISPONIVEL }));
+  } catch (error) {}
+  fecharComSeguranca(server, 1011, 'indisponivel');
+}
+
+async function proxyVozWebSocket(request, target, targetBasePath, path, incoming) {
+  const upgrade = (request.headers.get('Upgrade') || '').toLowerCase();
+  if (upgrade !== 'websocket') {
+    return new Response(JSON.stringify({ erro: 'Use WebSocket nesta rota.' }), {
+      status: 426,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }
+    });
+  }
+
+  const pair = new WebSocketPair();
+  const client = pair[0];
+  const server = pair[1];
+  server.accept();
+
+  const upstreamUrl = target.origin + targetBasePath + path + incoming.search;
+  const headers = new Headers();
+  headers.set('Upgrade', 'websocket');
+  headers.set('Connection', 'Upgrade');
+  headers.set('X-Forwarded-Proto', 'https');
+  const clientIp = request.headers.get('CF-Connecting-IP');
+  if (clientIp) headers.set('X-Forwarded-For', clientIp);
+  const cookie = request.headers.get('Cookie');
+  if (cookie) headers.set('Cookie', cookie);
+  const userAgent = request.headers.get('User-Agent');
+  if (userAgent) headers.set('User-Agent', userAgent);
+
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), WEBSOCKET_CONNECT_TIMEOUT_MS);
+  let upstreamResponse;
+  try {
+    upstreamResponse = await fetch(upstreamUrl, {
+      headers: headers,
+      signal: controller.signal
+    });
+  } catch (error) {
+    clearTimeout(timeoutId);
+    console.warn('[Luna Worker] Falha ao abrir WebSocket de voz no Render: ' + ((error && error.message) || 'erro'));
+    responderVozIndisponivel(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+  clearTimeout(timeoutId);
+
+  const upstream = upstreamResponse && upstreamResponse.webSocket ? upstreamResponse.webSocket : null;
+  if (!upstream) {
+    console.warn('[Luna Worker] Render nao aceitou o WebSocket de voz (status=' + (upstreamResponse ? upstreamResponse.status : 'sem resposta') + ').');
+    responderVozIndisponivel(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  try {
+    upstream.accept();
+  } catch (error) {
+    console.warn('[Luna Worker] Falha ao aceitar WebSocket do Render: ' + ((error && error.message) || 'erro'));
+    responderVozIndisponivel(server);
+    return new Response(null, { status: 101, webSocket: client });
+  }
+
+  let encerrado = false;
+  function encerrarAmbos(code, reason) {
+    if (encerrado) return;
+    encerrado = true;
+    fecharComSeguranca(server, code, reason);
+    fecharComSeguranca(upstream, code, reason);
+  }
+
+  server.addEventListener('message', (event) => {
+    if (encerrado) return;
+    try {
+      upstream.send(event.data);
+    } catch (error) {
+      encerrarAmbos(1011, 'erro');
+    }
+  });
+  upstream.addEventListener('message', (event) => {
+    if (encerrado) return;
+    try {
+      server.send(event.data);
+    } catch (error) {
+      encerrarAmbos(1011, 'erro');
+    }
+  });
+  server.addEventListener('close', (event) => {
+    encerrarAmbos(event && event.code, event && event.reason);
+  });
+  upstream.addEventListener('close', (event) => {
+    encerrarAmbos(event && event.code, event && event.reason);
+  });
+  server.addEventListener('error', () => {
+    encerrarAmbos(1011, 'erro');
+  });
+  upstream.addEventListener('error', () => {
+    encerrarAmbos(1011, 'erro');
+  });
+
+  return new Response(null, { status: 101, webSocket: client });
+}
+
 export default {
   async fetch(request) {
     const target = new URL(TARGET_URL);
@@ -81,6 +198,10 @@ export default {
     const method = request.method.toUpperCase();
     const ehChat = method === 'POST' && (path === '/chat' || path.endsWith('/chat'));
     const ehPing = method === 'GET' && (path === '/ping' || path.endsWith('/ping'));
+
+    if (method === 'GET' && (path === '/voice' || path.endsWith('/voice'))) {
+      return proxyVozWebSocket(request, target, targetBasePath, path, incoming);
+    }
 
     const requestHeaders = {};
     request.headers.forEach((value, key) => {

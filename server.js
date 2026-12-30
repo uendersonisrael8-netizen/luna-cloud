@@ -3,9 +3,11 @@
 require('dotenv').config({ quiet: true });
 
 const crypto = require('crypto');
+const http = require('http');
 const path = require('path');
 const express = require('express');
 const sharp = require('sharp');
+const { WebSocket, WebSocketServer } = require('ws');
 const { GoogleGenAI } = require('@google/genai');
 
 const PORT = Number(process.env.PORT) || 3000;
@@ -14,12 +16,25 @@ const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
 const MODELO = 'gemini-3.5-flash-lite';
 const NIVEL_RACIOCINIO = 'minimal';
 
+// Voz: modelo oficial da Gemini Live API (BidiGenerateContent) indicado para
+// conversas em tempo real em producao. O audio nativo e gerado pelo Google.
+const MODELO_VOZ = 'gemini-live-1';
+const VOZ_PADRAO = 'Kore';
+const VOZ_IDIOMA = 'pt-BR';
+const VOZ_TAXA_ENTRADA = 16000;
+const VOZ_TAXA_SAIDA = 24000;
+
 if (!GEMINI_API_KEY) {
   console.error('ERRO: GEMINI_API_KEY nao definida. Crie o arquivo .env localmente ou configure a variavel no Render.');
   process.exit(1);
 }
 
 const ai = new GoogleGenAI({ apiKey: GEMINI_API_KEY });
+// A Live API (BidiGenerateContent) usa a versao v1beta do WebSocket.
+const aiVoz = new GoogleGenAI({
+  apiKey: GEMINI_API_KEY,
+  httpOptions: { apiVersion: 'v1beta' }
+});
 
 const NOME_COOKIE = 'luna_sid';
 const MAX_MENSAGENS_HISTORICO = 10;
@@ -46,6 +61,21 @@ const PROMPT_IMAGEM_PADRAO = 'Analise esta imagem e descreva o que você vê em 
 const MAX_FONTES = 5;
 const MAX_RESULTADOS_BUSCA = 6;
 const PAUSA_GOOGLE_SEARCH_MS = 10 * 60 * 1000;
+
+// Limites do modo de voz: protegem a chave, evitam sessoes abertas esquecidas
+// (a Live API tem limite de duracao e timeout de inatividade) e controlam abuso.
+const MAX_VOZ_SESSOES = 20;
+const MAX_VOZ_POR_IP = 2;
+const VOZ_JANELA_MS = 60 * 1000;
+const VOZ_MAX_INICIOS_JANELA = 12;
+const VOZ_MAX_DURACAO_MS = 10 * 60 * 1000;
+const VOZ_INTERVALO_PING_MS = 25000;
+const VOZ_MAX_MENSAGEM_BYTES = 256 * 1024;
+const VOZ_MAX_TRECHO_AUDIO_BASE64 = 192000;
+const VOZ_MAX_TEXTO = 2000;
+const VOZ_PAUSA_RECONEXAO_MS = 800;
+const VOZ_MAX_RECONEXOES = 2;
+const VOZ_MAX_HANDLE = 512;
 
 const PERSONALIDADE = [
   'Você é a Luna, uma assistente amigável, inteligente e direta.',
@@ -944,6 +974,459 @@ function registrarErro(erro) {
   console.error('[Luna] Falha na chamada ao Gemini.' + status + ' ' + detalhe);
 }
 
+// ===========================================================================
+// Modo de voz: proxy WebSocket para a Gemini Live API oficial
+// ===========================================================================
+// O navegador/app nativo conecta em /voice (ws/wss) e troca JSON. O servidor
+// fala com a Live API usando a chave protegida no backend e retransmite o audio
+// PCM nativo (16 kHz entrada, 24 kHz saida) gerado pelo Google.
+
+const vozSessoesAtivas = new Set();
+const vozPorIp = new Map();
+const vozIniciosPorIp = new Map();
+
+function ipDoUpgrade(req) {
+  const encaminhado = req && req.headers ? req.headers['x-forwarded-for'] : '';
+  if (typeof encaminhado === 'string' && encaminhado.trim()) {
+    return encaminhado.split(',')[0].trim().slice(0, 80);
+  }
+  const remoto = req && req.socket && req.socket.remoteAddress ? req.socket.remoteAddress : '';
+  return String(remoto || 'desconhecido').slice(0, 80);
+}
+
+function consumirLimiteVoz(ip) {
+  const agora = Date.now();
+  if (vozIniciosPorIp.size > 2000) {
+    vozIniciosPorIp.forEach(function (registro, chave) {
+      if (!registro || agora - registro.inicio > VOZ_JANELA_MS) vozIniciosPorIp.delete(chave);
+    });
+  }
+  if (vozSessoesAtivas.size >= MAX_VOZ_SESSOES) {
+    return { ok: false, motivo: 'ocupado' };
+  }
+  const ativas = vozPorIp.get(ip) || 0;
+  if (ativas >= MAX_VOZ_POR_IP) {
+    return { ok: false, motivo: 'limite' };
+  }
+  const registro = vozIniciosPorIp.get(ip);
+  if (registro && agora - registro.inicio <= VOZ_JANELA_MS) {
+    if (registro.contagem >= VOZ_MAX_INICIOS_JANELA) {
+      return { ok: false, motivo: 'aguarde' };
+    }
+    registro.contagem += 1;
+  } else {
+    vozIniciosPorIp.set(ip, { inicio: agora, contagem: 1 });
+  }
+  return { ok: true };
+}
+
+function handleResumoValido(valor) {
+  if (typeof valor !== 'string') return '';
+  if (valor.length === 0 || valor.length > VOZ_MAX_HANDLE) return '';
+  if (!/^[A-Za-z0-9_\-+/=]+$/.test(valor)) return '';
+  return valor;
+}
+
+function enviarJsonVoz(ws, objeto) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  try {
+    ws.send(JSON.stringify(objeto));
+  } catch (erro) {}
+}
+
+function textoDePassosDeConteudo(passos) {
+  const partes = [];
+  const lista = Array.isArray(passos) ? passos : [];
+  for (let i = 0; i < lista.length; i += 1) {
+    const conteudo = lista[i] && Array.isArray(lista[i].content) ? lista[i].content : [];
+    for (let j = 0; j < conteudo.length; j += 1) {
+      const bloco = conteudo[j];
+      if (bloco && bloco.type === 'text' && typeof bloco.text === 'string') {
+        partes.push(bloco.text);
+      }
+    }
+  }
+  return partes.join(' ').replace(/\s+/g, ' ').trim().slice(0, 400);
+}
+
+// Usa as ultimas trocas do chat de texto da mesma sessao como contexto inicial
+// da conversa por voz (sem expor nada que nao seja da propria pessoa).
+function contextoTextoDaSessao(req) {
+  try {
+    const sid = lerCookie(req, NOME_COOKIE);
+    if (!sessaoIdValido(sid)) return '';
+    const sessao = sessoes.get(sid);
+    if (!sessao || !Array.isArray(sessao.historico) || sessao.historico.length === 0) return '';
+    const linhas = [];
+    const turnos = sessao.historico.slice(-3);
+    for (let i = 0; i < turnos.length; i += 1) {
+      const turno = turnos[i];
+      if (!turno) continue;
+      const usuario = textoDePassosDeConteudo([turno.usuario]);
+      const modelo = textoDePassosDeConteudo(turno.modelo);
+      if (usuario) linhas.push('Pessoa: ' + usuario);
+      if (modelo) linhas.push('Luna: ' + modelo);
+    }
+    let texto = linhas.join(' | ');
+    if (texto.length > 1600) texto = texto.slice(texto.length - 1600);
+    return texto;
+  } catch (erro) {
+    return '';
+  }
+}
+
+function instrucaoDeVoz(historicoTexto) {
+  const partes = [
+    PERSONALIDADE,
+    'Esta é uma conversa por voz em tempo real. Fale de forma natural, calorosa e concisa, como numa ligação telefônica.',
+    'Responda em frases curtas, uma ideia por vez, sem listas, sem numeração e sem ler símbolos ou formatação.',
+    'Você não tem ferramentas nesta conversa por voz. Se precisar de dados em tempo real (clima, notícias, preços), diga com honestidade que não consegue verificar por voz e sugira perguntar por texto no chat.',
+    contextoDataHora()
+  ];
+  if (historicoTexto) {
+    partes.push('Trechos recentes da conversa por texto com a pessoa (use apenas como contexto): ' + historicoTexto);
+  }
+  return partes.join(' ');
+}
+
+function iniciarSessaoDeVoz(ws, req) {
+  const ip = ipDoUpgrade(req);
+  const limite = consumirLimiteVoz(ip);
+  if (!limite.ok) {
+    const mensagens = {
+      ocupado: 'Muitas conversas de voz acontecendo agora. Tente novamente em instantes.',
+      limite: 'Você já tem uma conversa de voz aberta. Encerre a outra antes de iniciar outra.',
+      aguarde: 'Muitas tentativas de voz em pouco tempo. Aguarde um minuto e tente novamente.'
+    };
+    enviarJsonVoz(ws, { type: 'error', message: mensagens[limite.motivo] || mensagens.ocupado });
+    try { ws.close(1013, 'limite'); } catch (erro) {}
+    return;
+  }
+
+  let urlUpgrade = null;
+  try {
+    urlUpgrade = new URL(req.url || '/voice', 'http://localhost');
+  } catch (erro) {
+    urlUpgrade = null;
+  }
+  const handleInicial = urlUpgrade ? handleResumoValido(urlUpgrade.searchParams.get('resume') || '') : '';
+  const historicoTexto = contextoTextoDaSessao(req);
+
+  const estado = {
+    ws: ws,
+    ip: ip,
+    finalizado: false,
+    pronto: false,
+    jaPronto: false,
+    encerrando: false,
+    sessaoGemini: null,
+    handle: handleInicial,
+    geracao: 0,
+    reconexoes: 0,
+    conectando: false,
+    fechouDuranteConexao: false,
+    timerMax: null,
+    timerPing: null,
+    timerReconexao: null,
+    vivo: true,
+    finalizar: null,
+    inicio: Date.now()
+  };
+
+  vozSessoesAtivas.add(estado);
+  vozPorIp.set(ip, (vozPorIp.get(ip) || 0) + 1);
+
+  function finalizarVoz(motivo) {
+    if (estado.finalizado) return;
+    estado.finalizado = true;
+    estado.pronto = false;
+    estado.encerrando = true;
+    if (estado.timerMax) { clearTimeout(estado.timerMax); estado.timerMax = null; }
+    if (estado.timerPing) { clearInterval(estado.timerPing); estado.timerPing = null; }
+    if (estado.timerReconexao) { clearTimeout(estado.timerReconexao); estado.timerReconexao = null; }
+    vozSessoesAtivas.delete(estado);
+    const restantes = (vozPorIp.get(estado.ip) || 1) - 1;
+    if (restantes <= 0) vozPorIp.delete(estado.ip); else vozPorIp.set(estado.ip, restantes);
+    const sessao = estado.sessaoGemini;
+    estado.sessaoGemini = null;
+    if (sessao) {
+      try {
+        const fechamento = sessao.close();
+        if (fechamento && typeof fechamento.catch === 'function') fechamento.catch(function () {});
+      } catch (erro) {}
+    }
+    try {
+      if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+        ws.close(1000, motivo || 'fim');
+      }
+    } catch (erro) {}
+  }
+  estado.finalizar = finalizarVoz;
+
+  function tratarMensagemGemini(msg) {
+    if (!msg || typeof msg !== 'object') return;
+
+    if (msg.setupComplete) {
+      estado.pronto = true;
+      estado.reconexoes = 0;
+      const retomada = estado.jaPronto;
+      estado.jaPronto = true;
+      enviarJsonVoz(ws, {
+        type: 'ready',
+        model: MODELO_VOZ,
+        inputRate: VOZ_TAXA_ENTRADA,
+        outputRate: VOZ_TAXA_SAIDA,
+        resumed: retomada
+      });
+    }
+
+    if (msg.serverContent) {
+      const conteudo = msg.serverContent;
+      const partes = conteudo.modelTurn && Array.isArray(conteudo.modelTurn.parts) ? conteudo.modelTurn.parts : [];
+      for (let i = 0; i < partes.length; i += 1) {
+        const inline = partes[i] && partes[i].inlineData;
+        if (inline && typeof inline.data === 'string' && inline.data) {
+          if (ws.bufferedAmount > 1024 * 1024) continue;
+          enviarJsonVoz(ws, {
+            type: 'audio',
+            data: inline.data,
+            mimeType: typeof inline.mimeType === 'string' && inline.mimeType ? inline.mimeType : ('audio/pcm;rate=' + VOZ_TAXA_SAIDA)
+          });
+        }
+      }
+      if (conteudo.inputTranscription && typeof conteudo.inputTranscription.text === 'string' && conteudo.inputTranscription.text) {
+        enviarJsonVoz(ws, { type: 'input_transcript', text: conteudo.inputTranscription.text });
+      }
+      if (conteudo.outputTranscription && typeof conteudo.outputTranscription.text === 'string' && conteudo.outputTranscription.text) {
+        enviarJsonVoz(ws, { type: 'output_transcript', text: conteudo.outputTranscription.text });
+      }
+      if (conteudo.interrupted) {
+        enviarJsonVoz(ws, { type: 'interrupted' });
+      }
+      if (conteudo.turnComplete) {
+        enviarJsonVoz(ws, { type: 'turn_complete' });
+      }
+    }
+
+    if (msg.sessionResumptionUpdate) {
+      const atualizacao = msg.sessionResumptionUpdate;
+      if (atualizacao && atualizacao.resumable && typeof atualizacao.newHandle === 'string' && atualizacao.newHandle) {
+        estado.handle = handleResumoValido(atualizacao.newHandle) || estado.handle;
+        enviarJsonVoz(ws, { type: 'resumption', handle: atualizacao.newHandle, resumable: true });
+      } else {
+        enviarJsonVoz(ws, { type: 'resumption', resumable: false });
+      }
+    }
+
+    if (msg.goAway) {
+      enviarJsonVoz(ws, {
+        type: 'go_away',
+        timeLeft: typeof msg.goAway.timeLeft === 'string' ? msg.goAway.timeLeft : ''
+      });
+    }
+  }
+
+  function agendarReconexaoVoz() {
+    if (estado.finalizado || estado.encerrando) return;
+    if (estado.reconexoes >= VOZ_MAX_RECONEXOES) {
+      enviarJsonVoz(ws, { type: 'error', message: 'A conexão de voz caiu. Toque no microfone para tentar novamente.' });
+      finalizarVoz('reconexao');
+      return;
+    }
+    estado.reconexoes += 1;
+    const atraso = VOZ_PAUSA_RECONEXAO_MS * estado.reconexoes;
+    enviarJsonVoz(ws, { type: 'reconnecting' });
+    estado.timerReconexao = setTimeout(function () {
+      estado.timerReconexao = null;
+      if (estado.finalizado || estado.encerrando) return;
+      conectarAoGemini(false);
+    }, atraso);
+  }
+
+  async function conectarAoGemini(primeiraVez) {
+    if (estado.finalizado || estado.encerrando) return;
+    estado.geracao += 1;
+    const geracao = estado.geracao;
+    estado.pronto = false;
+    estado.conectando = true;
+    const configuracao = {
+      responseModalities: ['AUDIO'],
+      systemInstruction: { parts: [{ text: instrucaoDeVoz(historicoTexto) }] },
+      speechConfig: {
+        languageCode: VOZ_IDIOMA,
+        voiceConfig: { prebuiltVoiceConfig: { voiceName: VOZ_PADRAO } }
+      },
+      inputAudioTranscription: {},
+      outputAudioTranscription: {},
+      sessionResumption: estado.handle ? { handle: estado.handle } : {},
+      contextWindowCompression: { slidingWindow: {} }
+    };
+    try {
+      const sessao = await aiVoz.live.connect({
+        model: MODELO_VOZ,
+        config: configuracao,
+        callbacks: {
+          onopen: function () {},
+          onmessage: function (msg) {
+            if (estado.finalizado || geracao !== estado.geracao) return;
+            tratarMensagemGemini(msg);
+          },
+          onerror: function (erro) {
+            if (estado.finalizado || geracao !== estado.geracao) return;
+            const detalhe = sanitizarDetalhe(erro && erro.message ? erro.message : String(erro));
+            console.warn('[Luna] Erro na sessão de voz: ' + detalhe);
+          },
+          onclose: function () {
+            if (estado.finalizado || geracao !== estado.geracao) return;
+            estado.pronto = false;
+            if (estado.conectando) {
+              estado.fechouDuranteConexao = true;
+              return;
+            }
+            estado.sessaoGemini = null;
+            if (estado.encerrando) return;
+            agendarReconexaoVoz();
+          }
+        }
+      });
+      estado.conectando = false;
+      if (estado.finalizado || estado.encerrando || geracao !== estado.geracao) {
+        try {
+          const fechamento = sessao.close();
+          if (fechamento && typeof fechamento.catch === 'function') fechamento.catch(function () {});
+        } catch (erro) {}
+        return;
+      }
+      estado.sessaoGemini = sessao;
+      if (estado.fechouDuranteConexao) {
+        estado.fechouDuranteConexao = false;
+        estado.sessaoGemini = null;
+        estado.pronto = false;
+        try {
+          const fechamento = sessao.close();
+          if (fechamento && typeof fechamento.catch === 'function') fechamento.catch(function () {});
+        } catch (erro) {}
+        agendarReconexaoVoz();
+      }
+    } catch (erro) {
+      estado.conectando = false;
+      estado.fechouDuranteConexao = false;
+      if (estado.finalizado || geracao !== estado.geracao) return;
+      const status = Number(erro && erro.status) || 0;
+      const detalhe = sanitizarDetalhe(erro && erro.message ? erro.message : String(erro));
+      console.error('[Luna] Falha ao conectar voz (status ' + (status || 'sem status') + '): ' + detalhe);
+      if (!primeiraVez && estado.reconexoes < VOZ_MAX_RECONEXOES) {
+        estado.sessaoGemini = null;
+        agendarReconexaoVoz();
+        return;
+      }
+      enviarJsonVoz(ws, {
+        type: 'error',
+        message: status === 429
+          ? 'Muitas conversas de voz em pouco tempo. Aguarde alguns segundos e tente novamente.'
+          : 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.'
+      });
+      finalizarVoz('erro');
+    }
+  }
+
+  ws.on('pong', function () {
+    estado.vivo = true;
+  });
+
+  ws.on('message', function (dados, ehBinario) {
+    if (estado.finalizado) return;
+    if (ehBinario) return;
+    let texto = '';
+    try {
+      texto = Buffer.isBuffer(dados) ? dados.toString('utf8') : String(dados);
+    } catch (erro) {
+      return;
+    }
+    if (texto.length === 0 || texto.length > VOZ_MAX_MENSAGEM_BYTES) return;
+    let msg = null;
+    try {
+      msg = JSON.parse(texto);
+    } catch (erro) {
+      return;
+    }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
+    const tipo = typeof msg.type === 'string' ? msg.type : '';
+
+    if (tipo === 'stop') {
+      estado.encerrando = true;
+      enviarJsonVoz(ws, { type: 'closed', motivo: 'encerrado' });
+      finalizarVoz('encerrado');
+      return;
+    }
+
+    if (tipo === 'audio') {
+      if (!estado.pronto || !estado.sessaoGemini) return;
+      const data = typeof msg.data === 'string' ? msg.data : '';
+      if (!data || data.length > VOZ_MAX_TRECHO_AUDIO_BASE64 || !/^[A-Za-z0-9+/]+={0,2}$/.test(data)) return;
+      try {
+        estado.sessaoGemini.sendRealtimeInput({
+          audio: { data: data, mimeType: 'audio/pcm;rate=' + VOZ_TAXA_ENTRADA }
+        });
+      } catch (erro) {
+        console.warn('[Luna] Falha ao enviar áudio para a Live API: ' + sanitizarDetalhe(erro && erro.message ? erro.message : String(erro)));
+      }
+      return;
+    }
+
+    if (tipo === 'text') {
+      if (!estado.pronto || !estado.sessaoGemini) return;
+      const mensagem = typeof msg.text === 'string' ? msg.text.trim() : '';
+      if (!mensagem || mensagem.length > VOZ_MAX_TEXTO) return;
+      try {
+        estado.sessaoGemini.sendRealtimeInput({ text: mensagem });
+      } catch (erro) {
+        console.warn('[Luna] Falha ao enviar texto para a Live API: ' + sanitizarDetalhe(erro && erro.message ? erro.message : String(erro)));
+      }
+      return;
+    }
+
+    if (tipo === 'audio_stream_end') {
+      if (!estado.pronto || !estado.sessaoGemini) return;
+      try {
+        estado.sessaoGemini.sendRealtimeInput({ audioStreamEnd: true });
+      } catch (erro) {}
+    }
+  });
+
+  ws.on('close', function () {
+    finalizarVoz('cliente');
+  });
+
+  ws.on('error', function (erro) {
+    console.warn('[Luna] Erro no WebSocket de voz: ' + sanitizarDetalhe(erro && erro.message ? erro.message : String(erro)));
+    finalizarVoz('erro');
+  });
+
+  estado.timerPing = setInterval(function () {
+    if (estado.finalizado) return;
+    if (!estado.vivo) {
+      try { ws.terminate(); } catch (erro) {}
+      finalizarVoz('timeout');
+      return;
+    }
+    estado.vivo = false;
+    try { ws.ping(); } catch (erro) {}
+  }, VOZ_INTERVALO_PING_MS);
+
+  estado.timerMax = setTimeout(function () {
+    if (estado.finalizado) return;
+    enviarJsonVoz(ws, {
+      type: 'notice',
+      message: 'A conversa por voz atingiu o limite de duração. Toque no microfone para iniciar outra.'
+    });
+    estado.encerrando = true;
+    finalizarVoz('duracao');
+  }, VOZ_MAX_DURACAO_MS);
+
+  conectarAoGemini(true);
+}
+
 const app = express();
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
@@ -1060,8 +1543,37 @@ app.use(function tratarErro(err, req, res, next) {
   return res.status(500).json({ erro: 'Erro interno do servidor.' });
 });
 
-const servidor = app.listen(PORT, '0.0.0.0', function servidorIniciado() {
-  console.log('Luna Cloud ouvindo em http://localhost:' + PORT + ' (modelo: ' + MODELO + ')');
+const servidor = http.createServer(app);
+const wssVoz = new WebSocketServer({ noServer: true, maxPayload: VOZ_MAX_MENSAGEM_BYTES });
+
+servidor.on('upgrade', function upgradeDeVoz(req, socket, head) {
+  let caminho = '';
+  try {
+    caminho = new URL(req.url || '/', 'http://localhost').pathname;
+  } catch (erro) {
+    caminho = '';
+  }
+  if (caminho !== '/voice' || (req.method && req.method.toUpperCase() !== 'GET')) {
+    try { socket.destroy(); } catch (erro) {}
+    return;
+  }
+  wssVoz.handleUpgrade(req, socket, head, function conexaoDeVoz(ws) {
+    wssVoz.emit('connection', ws, req);
+  });
+});
+
+wssVoz.on('connection', function conexaoVoz(ws, req) {
+  try {
+    iniciarSessaoDeVoz(ws, req);
+  } catch (erro) {
+    console.error('[Luna] Falha ao iniciar sessão de voz: ' + sanitizarDetalhe(erro && erro.message ? erro.message : String(erro)));
+    enviarJsonVoz(ws, { type: 'error', message: 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.' });
+    try { ws.close(1011, 'erro'); } catch (erroClose) {}
+  }
+});
+
+servidor.listen(PORT, '0.0.0.0', function servidorIniciado() {
+  console.log('Luna Cloud ouvindo em http://localhost:' + PORT + ' (texto: ' + MODELO + ', voz: ' + MODELO_VOZ + ')');
 });
 
 servidor.on('error', function falhaNoServidor(erro) {
@@ -1070,9 +1582,16 @@ servidor.on('error', function falhaNoServidor(erro) {
 });
 
 function encerrar() {
+  vozSessoesAtivas.forEach(function (estado) {
+    if (estado && typeof estado.finalizar === 'function') {
+      try { estado.finalizar('servidor'); } catch (erro) {}
+    }
+  });
+  try { wssVoz.close(); } catch (erro) {}
   servidor.close(function () {
     process.exit(0);
   });
+  setTimeout(function () { process.exit(0); }, 3000).unref();
 }
 
 process.on('SIGTERM', encerrar);

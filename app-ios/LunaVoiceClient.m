@@ -127,14 +127,11 @@ static void LunaVoiceSendDebugStep(NSString *step) {
         request.timeoutInterval = 2.5;
         [request setValue:@"application/json" forHTTPHeaderField:@"Content-Type"];
         request.HTTPBody = body;
-        if ([NSThread isMainThread]) {
-            [NSURLConnection sendAsynchronousRequest:request queue:[NSOperationQueue mainQueue] completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
-            }];
-        } else {
-            NSHTTPURLResponse *response = nil;
-            NSError *error = nil;
-            [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
-        }
+        // Envio sincrono garante que a etapa chegue ao servidor ANTES de um
+        // proximo passo (importante para diagnostico de crash no iPad 1).
+        NSHTTPURLResponse *response = nil;
+        NSError *error = nil;
+        [NSURLConnection sendSynchronousRequest:request returningResponse:&response error:&error];
     } @catch (NSException *exception) {
     }
 }
@@ -385,11 +382,10 @@ static void LunaVoiceOutputCallback(void *inUserData,
             return;
         }
         LunaVoiceLogStep(@"permission: concedida (ou nao exigida no iOS 7)");
-        // Configura a AVAudioSession (PlayAndRecord + setActive) NA MAIN THREAD
-        // antes de iniciar qualquer gravador/captura, conforme exigido no iOS 7.
-        [strongSelf configureAudioSessionOnMainThread];
-        // Toda a inicializacao (microfone, WebSocket) roda em segundo plano;
-        // a interface nunca e bloqueada.
+        // NAO ativamos a sessao de audio no toque: no iPad 1 (iOS 7) ativa-la
+        // cedo derruba o app. A sessao e o microfone so sao ativados depois que
+        // o WebSocket fica pronto (startAudioSessionAfterReady), quando o audio
+        // e realmente necessario. Aqui so abrimos a conexao em segundo plano.
         [strongSelf performOnVoiceThread:^{
             [strongSelf beginConnection];
         }];

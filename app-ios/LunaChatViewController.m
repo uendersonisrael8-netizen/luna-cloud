@@ -1611,7 +1611,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                                        timeoutInterval:kLunaPingTimeoutSeconds];
     [request setHTTPMethod:@"GET"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/1.4" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/1.5" forHTTPHeaderField:@"User-Agent"];
     __weak LunaChatViewController *weakSelf = self;
     [NSURLConnection sendAsynchronousRequest:request
                                        queue:[NSOperationQueue mainQueue]
@@ -2160,7 +2160,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/1.4" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/1.5" forHTTPHeaderField:@"User-Agent"];
     [request setHTTPBody:body];
     body = nil;
 

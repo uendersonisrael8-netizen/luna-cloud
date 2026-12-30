@@ -1,35 +1,403 @@
 #import "LunaChatViewController.h"
 #import <QuartzCore/QuartzCore.h>
+#import <math.h>
 
 static NSString * const kLunaServerURLKey = @"LunaServerURL";
+static NSString * const kLunaMessageCellIdentifier = @"LunaMessageCell";
+static NSString * const kLunaTypingCellIdentifier = @"LunaTypingCell";
 static NSInteger const kLunaConfigAlertTag = 1001;
 static NSUInteger const kLunaMaxMessageLength = 2000;
+static NSUInteger const kLunaMaxMessages = 200;
+
+static CGFloat const kLunaHeaderHeight = 52.0f;
+static CGFloat const kLunaHeaderButtonSize = 44.0f;
+static CGFloat const kLunaComposerHeight = 60.0f;
+static CGFloat const kLunaPillHeight = 40.0f;
+static CGFloat const kLunaSendSize = 32.0f;
+static CGFloat const kLunaSideMargin = 16.0f;
+static CGFloat const kLunaRowGutter = 8.0f;
+static CGFloat const kLunaAvatarSize = 28.0f;
+static CGFloat const kLunaAvatarGap = 10.0f;
+static CGFloat const kLunaBubblePaddingH = 14.0f;
+static CGFloat const kLunaBubblePaddingV = 10.0f;
+static CGFloat const kLunaLunaTextOffsetY = 4.0f;
+static CGFloat const kLunaNoticeGutter = 6.0f;
+static CGFloat const kLunaTypingRowHeight = 44.0f;
+
+typedef enum {
+    LunaMessageRoleLuna = 0,
+    LunaMessageRoleUser = 1,
+    LunaMessageRoleNotice = 2
+} LunaMessageRole;
 
 static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     return [UIColor colorWithRed:(r / 255.0f) green:(g / 255.0f) blue:(b / 255.0f) alpha:1.0f];
 }
 
-@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate>
+static UIColor *LunaBackgroundColor(void) {
+    static UIColor *color = nil;
+    if (color == nil) color = LunaColor(33.0f, 33.0f, 33.0f);
+    return color;
+}
+
+static UIColor *LunaSurfaceColor(void) {
+    static UIColor *color = nil;
+    if (color == nil) color = LunaColor(47.0f, 47.0f, 47.0f);
+    return color;
+}
+
+static UIColor *LunaTextColor(void) {
+    static UIColor *color = nil;
+    if (color == nil) color = LunaColor(236.0f, 236.0f, 236.0f);
+    return color;
+}
+
+static UIColor *LunaMutedTextColor(void) {
+    static UIColor *color = nil;
+    if (color == nil) color = LunaColor(154.0f, 154.0f, 154.0f);
+    return color;
+}
+
+static UIColor *LunaAvatarBorderColor(void) {
+    static UIColor *color = nil;
+    if (color == nil) color = LunaColor(60.0f, 60.0f, 60.0f);
+    return color;
+}
+
+static UIFont *LunaFontForRole(LunaMessageRole role) {
+    if (role == LunaMessageRoleNotice) {
+        return [UIFont systemFontOfSize:13.0f];
+    }
+    return [UIFont systemFontOfSize:17.0f];
+}
+
+static CGFloat LunaClampedWidth(CGFloat width) {
+    if (width < 120.0f) {
+        return 120.0f;
+    }
+    return width;
+}
+
+static CGFloat LunaUserBubbleMaxWidth(CGFloat width) {
+    CGFloat maxBubble = floorf(width * 0.72f);
+    CGFloat available = width - (2.0f * kLunaSideMargin);
+    if (maxBubble > available) {
+        maxBubble = available;
+    }
+    if (maxBubble < 80.0f) {
+        maxBubble = 80.0f;
+    }
+    return maxBubble;
+}
+
+static CGSize LunaMessageTextSize(LunaMessageRole role, NSString *text, CGFloat width) {
+    UIFont *font = LunaFontForRole(role);
+    CGFloat safeWidth = LunaClampedWidth(width);
+    CGFloat maxWidth = 40.0f;
+    if (role == LunaMessageRoleUser) {
+        maxWidth = LunaUserBubbleMaxWidth(safeWidth) - (2.0f * kLunaBubblePaddingH);
+    } else if (role == LunaMessageRoleLuna) {
+        maxWidth = safeWidth - kLunaSideMargin - kLunaAvatarSize - kLunaAvatarGap - kLunaSideMargin;
+    } else {
+        maxWidth = safeWidth - 48.0f;
+    }
+    if (maxWidth < 40.0f) {
+        maxWidth = 40.0f;
+    }
+    NSString *safeText = (text != nil) ? text : @"";
+    CGSize size = [safeText sizeWithFont:font
+                      constrainedToSize:CGSizeMake(maxWidth, CGFLOAT_MAX)
+                          lineBreakMode:NSLineBreakByWordWrapping];
+    size.width = ceilf(size.width);
+    size.height = ceilf(size.height);
+    return size;
+}
+
+static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloat width) {
+    CGFloat safeWidth = LunaClampedWidth(width);
+    CGSize size = LunaMessageTextSize(role, text, safeWidth);
+    if (role == LunaMessageRoleUser) {
+        return size.height + (2.0f * kLunaBubblePaddingV) + (2.0f * kLunaRowGutter);
+    }
+    if (role == LunaMessageRoleLuna) {
+        CGFloat contentHeight = size.height + kLunaLunaTextOffsetY;
+        if (contentHeight < kLunaAvatarSize) {
+            contentHeight = kLunaAvatarSize;
+        }
+        return contentHeight + (2.0f * kLunaRowGutter);
+    }
+    return size.height + (2.0f * kLunaNoticeGutter);
+}
+
+#pragma mark - Modelo e celulas
+
+@interface LunaMessage : NSObject
+@property (nonatomic, assign) LunaMessageRole role;
+@property (nonatomic, copy) NSString *text;
++ (LunaMessage *)messageWithRole:(LunaMessageRole)role text:(NSString *)text;
+@end
+
+@implementation LunaMessage
++ (LunaMessage *)messageWithRole:(LunaMessageRole)role text:(NSString *)text {
+    LunaMessage *message = [[LunaMessage alloc] init];
+    message.role = role;
+    message.text = text;
+    return message;
+}
+@end
+
+@interface LunaMessageCell : UITableViewCell {
+    UIView *_bubbleView;
+    UILabel *_messageLabel;
+    UIView *_avatarView;
+    UILabel *_avatarLabel;
+    LunaMessageRole _messageRole;
+    NSString *_messageText;
+}
+- (void)configureWithMessage:(LunaMessage *)message;
+@end
+
+@interface LunaTypingCell : UITableViewCell {
+    UIView *_avatarView;
+    UILabel *_avatarLabel;
+    UILabel *_typingLabel;
+    UIView *_dotView;
+}
+- (void)startPulsing;
+@end
+
+#pragma mark - Celula de mensagem
+
+@implementation LunaMessageCell
+
+- (id)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = LunaBackgroundColor();
+        self.contentView.backgroundColor = LunaBackgroundColor();
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _bubbleView = [[UIView alloc] initWithFrame:CGRectZero];
+        _bubbleView.backgroundColor = LunaSurfaceColor();
+        _bubbleView.layer.cornerRadius = 16.0f;
+        _bubbleView.userInteractionEnabled = NO;
+        [self.contentView addSubview:_bubbleView];
+
+        _messageLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _messageLabel.backgroundColor = [UIColor clearColor];
+        _messageLabel.opaque = NO;
+        _messageLabel.numberOfLines = 0;
+        _messageLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        [self.contentView addSubview:_messageLabel];
+
+        _avatarView = [[UIView alloc] initWithFrame:CGRectZero];
+        _avatarView.backgroundColor = LunaSurfaceColor();
+        _avatarView.layer.cornerRadius = kLunaAvatarSize / 2.0f;
+        _avatarView.layer.borderWidth = 1.0f;
+        _avatarView.layer.borderColor = LunaAvatarBorderColor().CGColor;
+        _avatarView.userInteractionEnabled = NO;
+        [self.contentView addSubview:_avatarView];
+
+        _avatarLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0f, 0.0f, kLunaAvatarSize, kLunaAvatarSize)];
+        _avatarLabel.backgroundColor = [UIColor clearColor];
+        _avatarLabel.text = @"✦";
+        _avatarLabel.textColor = LunaTextColor();
+        _avatarLabel.font = [UIFont boldSystemFontOfSize:14.0f];
+        _avatarLabel.textAlignment = NSTextAlignmentCenter;
+        [_avatarView addSubview:_avatarLabel];
+    }
+    return self;
+}
+
+- (void)configureWithMessage:(LunaMessage *)message {
+    _messageRole = message.role;
+    _messageText = [message.text copy];
+    _messageLabel.font = LunaFontForRole(_messageRole);
+    _messageLabel.text = _messageText;
+
+    if (_messageRole == LunaMessageRoleUser) {
+        _messageLabel.textColor = LunaTextColor();
+        _messageLabel.textAlignment = NSTextAlignmentLeft;
+        _bubbleView.hidden = NO;
+        _avatarView.hidden = YES;
+    } else if (_messageRole == LunaMessageRoleLuna) {
+        _messageLabel.textColor = LunaTextColor();
+        _messageLabel.textAlignment = NSTextAlignmentLeft;
+        _bubbleView.hidden = YES;
+        _avatarView.hidden = NO;
+    } else {
+        _messageLabel.textColor = LunaMutedTextColor();
+        _messageLabel.textAlignment = NSTextAlignmentCenter;
+        _bubbleView.hidden = YES;
+        _avatarView.hidden = YES;
+    }
+    [self setNeedsLayout];
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat width = self.contentView.bounds.size.width;
+    if (width <= 0.0f) {
+        return;
+    }
+    CGSize textSize = LunaMessageTextSize(_messageRole, _messageText, width);
+
+    if (_messageRole == LunaMessageRoleUser) {
+        CGFloat maxBubbleWidth = LunaUserBubbleMaxWidth(width);
+        CGFloat bubbleWidth = textSize.width + (2.0f * kLunaBubblePaddingH);
+        if (bubbleWidth > maxBubbleWidth) {
+            bubbleWidth = maxBubbleWidth;
+        }
+        CGFloat bubbleHeight = textSize.height + (2.0f * kLunaBubblePaddingV);
+        CGFloat bubbleX = width - kLunaSideMargin - bubbleWidth;
+        if (bubbleX < kLunaSideMargin) {
+            bubbleX = kLunaSideMargin;
+        }
+        bubbleX = floorf(bubbleX);
+        _bubbleView.frame = CGRectMake(bubbleX, kLunaRowGutter, bubbleWidth, bubbleHeight);
+        _messageLabel.frame = CGRectMake(bubbleX + kLunaBubblePaddingH,
+                                         kLunaRowGutter + kLunaBubblePaddingV,
+                                         bubbleWidth - (2.0f * kLunaBubblePaddingH),
+                                         textSize.height);
+    } else if (_messageRole == LunaMessageRoleLuna) {
+        _avatarView.frame = CGRectMake(kLunaSideMargin, kLunaRowGutter, kLunaAvatarSize, kLunaAvatarSize);
+        _avatarLabel.frame = CGRectMake(0.0f, 0.0f, kLunaAvatarSize, kLunaAvatarSize);
+        CGFloat labelX = kLunaSideMargin + kLunaAvatarSize + kLunaAvatarGap;
+        CGFloat labelWidth = width - labelX - kLunaSideMargin;
+        if (labelWidth < 40.0f) {
+            labelWidth = 40.0f;
+        }
+        _messageLabel.frame = CGRectMake(labelX,
+                                         kLunaRowGutter + kLunaLunaTextOffsetY,
+                                         labelWidth,
+                                         textSize.height);
+    } else {
+        CGFloat labelX = 24.0f;
+        CGFloat labelWidth = width - 48.0f;
+        if (labelWidth < 40.0f) {
+            labelWidth = 40.0f;
+        }
+        _messageLabel.frame = CGRectMake(labelX, kLunaNoticeGutter, labelWidth, textSize.height);
+    }
+}
+
+@end
+
+#pragma mark - Celula de digitacao
+
+@implementation LunaTypingCell
+
+- (id)initWithStyle:(UITableViewCellStyle)style reuseIdentifier:(NSString *)reuseIdentifier {
+    self = [super initWithStyle:style reuseIdentifier:reuseIdentifier];
+    if (self) {
+        self.backgroundColor = LunaBackgroundColor();
+        self.contentView.backgroundColor = LunaBackgroundColor();
+        self.selectionStyle = UITableViewCellSelectionStyleNone;
+
+        _avatarView = [[UIView alloc] initWithFrame:CGRectZero];
+        _avatarView.backgroundColor = LunaSurfaceColor();
+        _avatarView.layer.cornerRadius = kLunaAvatarSize / 2.0f;
+        _avatarView.layer.borderWidth = 1.0f;
+        _avatarView.layer.borderColor = LunaAvatarBorderColor().CGColor;
+        _avatarView.userInteractionEnabled = NO;
+        [self.contentView addSubview:_avatarView];
+
+        _avatarLabel = [[UILabel alloc] initWithFrame:CGRectMake(0.0f, 0.0f, kLunaAvatarSize, kLunaAvatarSize)];
+        _avatarLabel.backgroundColor = [UIColor clearColor];
+        _avatarLabel.text = @"✦";
+        _avatarLabel.textColor = LunaTextColor();
+        _avatarLabel.font = [UIFont boldSystemFontOfSize:14.0f];
+        _avatarLabel.textAlignment = NSTextAlignmentCenter;
+        [_avatarView addSubview:_avatarLabel];
+
+        _typingLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _typingLabel.backgroundColor = [UIColor clearColor];
+        _typingLabel.text = @"Luna está digitando...";
+        _typingLabel.textColor = LunaMutedTextColor();
+        _typingLabel.font = [UIFont systemFontOfSize:15.0f];
+        _typingLabel.textAlignment = NSTextAlignmentLeft;
+        [self.contentView addSubview:_typingLabel];
+
+        _dotView = [[UIView alloc] initWithFrame:CGRectZero];
+        _dotView.backgroundColor = LunaTextColor();
+        _dotView.layer.cornerRadius = 4.0f;
+        _dotView.userInteractionEnabled = NO;
+        [self.contentView addSubview:_dotView];
+    }
+    return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat width = self.contentView.bounds.size.width;
+    if (width <= 0.0f) {
+        return;
+    }
+    _avatarView.frame = CGRectMake(kLunaSideMargin, kLunaRowGutter, kLunaAvatarSize, kLunaAvatarSize);
+    _avatarLabel.frame = CGRectMake(0.0f, 0.0f, kLunaAvatarSize, kLunaAvatarSize);
+
+    CGFloat labelX = kLunaSideMargin + kLunaAvatarSize + kLunaAvatarGap;
+    CGSize textSize = [_typingLabel.text sizeWithFont:_typingLabel.font];
+    CGFloat labelWidth = ceilf(textSize.width);
+    CGFloat maxLabelWidth = width - labelX - kLunaSideMargin - 16.0f;
+    if (labelWidth > maxLabelWidth) {
+        labelWidth = maxLabelWidth;
+    }
+    if (labelWidth < 40.0f) {
+        labelWidth = 40.0f;
+    }
+    _typingLabel.frame = CGRectMake(labelX, kLunaRowGutter, labelWidth, kLunaAvatarSize);
+
+    CGFloat dotX = labelX + labelWidth + 7.0f;
+    CGFloat dotY = kLunaRowGutter + ((kLunaAvatarSize - 8.0f) / 2.0f);
+    _dotView.frame = CGRectMake(dotX, dotY, 8.0f, 8.0f);
+}
+
+- (void)startPulsing {
+    CALayer *dotLayer = _dotView.layer;
+    [dotLayer removeAnimationForKey:@"luna.typing.pulse"];
+    CABasicAnimation *pulse = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    pulse.fromValue = [NSNumber numberWithFloat:0.25f];
+    pulse.toValue = [NSNumber numberWithFloat:1.0f];
+    pulse.duration = 0.65;
+    pulse.autoreverses = YES;
+    pulse.repeatCount = HUGE_VALF;
+    pulse.timingFunction = [CAMediaTimingFunction functionWithName:kCAMediaTimingFunctionEaseInEaseOut];
+    [dotLayer addAnimation:pulse forKey:@"luna.typing.pulse"];
+}
+
+- (void)prepareForReuse {
+    [super prepareForReuse];
+    [_dotView.layer removeAnimationForKey:@"luna.typing.pulse"];
+}
+
+@end
+
+#pragma mark - Controlador
+
+@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
+@property (nonatomic, strong) UIButton *newChatButton;
 @property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *statusLabel;
-@property (nonatomic, strong) UIActivityIndicatorView *activityIndicator;
 @property (nonatomic, strong) UIButton *configButton;
 @property (nonatomic, strong) UIView *headerSeparator;
 
-@property (nonatomic, strong) UITextView *chatTextView;
+@property (nonatomic, strong) UITableView *tableView;
+
 @property (nonatomic, strong) UIView *composerView;
 @property (nonatomic, strong) UIView *composerSeparator;
+@property (nonatomic, strong) UIView *inputPillView;
 @property (nonatomic, strong) UITextField *inputField;
 @property (nonatomic, strong) UIButton *sendButton;
 
-@property (nonatomic, strong) NSMutableString *transcriptText;
+@property (nonatomic, strong) NSMutableArray *messages;
 @property (nonatomic, strong) NSURLConnection *connection;
 @property (nonatomic, strong) NSMutableData *responseData;
 @property (nonatomic, assign) NSInteger responseStatusCode;
 @property (nonatomic, assign) BOOL sending;
 @property (nonatomic, assign) CGFloat keyboardOverlap;
+@property (nonatomic, assign) CGFloat lastLayoutWidth;
 @property (nonatomic, copy) NSString *pendingConfigText;
 
 @end
@@ -48,119 +416,120 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
         self.automaticallyAdjustsScrollViewInsets = NO;
     }
 
-    self.view.backgroundColor = LunaColor(14.0f, 16.0f, 23.0f);
-    self.transcriptText = [NSMutableString stringWithString:
-        @"Luna: Olá! Eu sou a Luna.\n\nToque em \"Configurar Servidor\" e informe a URL do seu servidor no Render para começar."];
+    self.view.backgroundColor = LunaBackgroundColor();
+    self.messages = [NSMutableArray arrayWithCapacity:32];
+    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
+                                                     text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
 
-    UIColor *panelColor = LunaColor(20.0f, 24.0f, 34.0f);
-    UIColor *chatColor = LunaColor(23.0f, 28.0f, 40.0f);
-    UIColor *borderColor = LunaColor(43.0f, 51.0f, 70.0f);
-    UIColor *textColor = LunaColor(236.0f, 240.0f, 248.0f);
-    UIColor *mutedColor = LunaColor(150.0f, 163.0f, 188.0f);
-    UIColor *accentColor = LunaColor(59.0f, 130.0f, 246.0f);
-    UIColor *configColor = LunaColor(35.0f, 43.0f, 61.0f);
-
-    // Cabecalho
+    // Cabecalho estilo ChatGPT
     self.headerView = [[UIView alloc] initWithFrame:CGRectZero];
-    self.headerView.backgroundColor = panelColor;
+    self.headerView.backgroundColor = LunaBackgroundColor();
+    [self.view addSubview:self.headerView];
+
+    self.newChatButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.newChatButton.backgroundColor = [UIColor clearColor];
+    self.newChatButton.titleLabel.font = [UIFont systemFontOfSize:30.0f];
+    [self.newChatButton setTitle:@"+" forState:UIControlStateNormal];
+    [self.newChatButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
+    [self.newChatButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
+    self.newChatButton.accessibilityLabel = @"Novo chat";
+    [self.newChatButton addTarget:self action:@selector(newChatButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.headerView addSubview:self.newChatButton];
 
     self.titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.titleLabel.backgroundColor = [UIColor clearColor];
     self.titleLabel.text = @"Luna IA";
-    self.titleLabel.textColor = textColor;
-    self.titleLabel.font = [UIFont boldSystemFontOfSize:27.0f];
+    self.titleLabel.textColor = LunaTextColor();
+    self.titleLabel.font = [UIFont boldSystemFontOfSize:17.0f];
+    self.titleLabel.textAlignment = NSTextAlignmentCenter;
+    self.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.headerView addSubview:self.titleLabel];
 
-    self.statusLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.statusLabel.backgroundColor = [UIColor clearColor];
-    self.statusLabel.textColor = mutedColor;
-    self.statusLabel.font = [UIFont systemFontOfSize:14.0f];
-    [self.headerView addSubview:self.statusLabel];
-
-    self.activityIndicator = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];
-    self.activityIndicator.hidesWhenStopped = YES;
-    [self.headerView addSubview:self.activityIndicator];
-
     self.configButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.configButton.backgroundColor = configColor;
-    self.configButton.layer.cornerRadius = 9.0f;
-    self.configButton.layer.borderWidth = 1.0f;
-    self.configButton.layer.borderColor = borderColor.CGColor;
-    self.configButton.titleLabel.font = [UIFont boldSystemFontOfSize:16.0f];
-    [self.configButton setTitle:@"Configurar Servidor" forState:UIControlStateNormal];
-    [self.configButton setTitleColor:textColor forState:UIControlStateNormal];
-    [self.configButton setTitleColor:accentColor forState:UIControlStateHighlighted];
+    self.configButton.backgroundColor = [UIColor clearColor];
+    self.configButton.titleLabel.font = [UIFont systemFontOfSize:23.0f];
+    [self.configButton setTitle:@"⚙" forState:UIControlStateNormal];
+    [self.configButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
+    [self.configButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
+    self.configButton.accessibilityLabel = @"Configurar servidor";
     [self.configButton addTarget:self action:@selector(configButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.headerView addSubview:self.configButton];
 
     self.headerSeparator = [[UIView alloc] initWithFrame:CGRectZero];
-    self.headerSeparator.backgroundColor = borderColor;
+    self.headerSeparator.backgroundColor = LunaSurfaceColor();
     [self.headerView addSubview:self.headerSeparator];
 
-    [self.view addSubview:self.headerView];
-
     // Area de conversa
-    self.chatTextView = [[UITextView alloc] initWithFrame:CGRectZero];
-    self.chatTextView.backgroundColor = chatColor;
-    self.chatTextView.textColor = textColor;
-    self.chatTextView.font = [UIFont systemFontOfSize:18.0f];
-    self.chatTextView.editable = NO;
-    self.chatTextView.selectable = YES;
-    self.chatTextView.scrollEnabled = YES;
-    self.chatTextView.alwaysBounceVertical = YES;
-    self.chatTextView.dataDetectorTypes = UIDataDetectorTypeNone;
-    self.chatTextView.contentInset = UIEdgeInsetsMake(8.0f, 8.0f, 8.0f, 8.0f);
-    self.chatTextView.layer.cornerRadius = 14.0f;
-    self.chatTextView.layer.borderWidth = 1.0f;
-    self.chatTextView.layer.borderColor = borderColor.CGColor;
-    self.chatTextView.text = self.transcriptText;
-    if ([self.chatTextView respondsToSelector:@selector(setKeyboardDismissMode:)]) {
-        self.chatTextView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    self.tableView = [[UITableView alloc] initWithFrame:CGRectZero style:UITableViewStylePlain];
+    self.tableView.backgroundColor = LunaBackgroundColor();
+    self.tableView.separatorStyle = UITableViewCellSeparatorStyleNone;
+    self.tableView.dataSource = self;
+    self.tableView.delegate = self;
+    self.tableView.allowsSelection = NO;
+    self.tableView.alwaysBounceVertical = YES;
+    self.tableView.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    self.tableView.contentInset = UIEdgeInsetsMake(6.0f, 0.0f, 6.0f, 0.0f);
+    if ([self.tableView respondsToSelector:@selector(setKeyboardDismissMode:)]) {
+        self.tableView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     }
-    [self.view addSubview:self.chatTextView];
+    [self.view addSubview:self.tableView];
 
-    // Barra de digitacao
+    // Barra inferior com campo em pilula
     self.composerView = [[UIView alloc] initWithFrame:CGRectZero];
-    self.composerView.backgroundColor = panelColor;
+    self.composerView.backgroundColor = LunaBackgroundColor();
+    [self.view addSubview:self.composerView];
 
     self.composerSeparator = [[UIView alloc] initWithFrame:CGRectZero];
-    self.composerSeparator.backgroundColor = borderColor;
+    self.composerSeparator.backgroundColor = LunaSurfaceColor();
     [self.composerView addSubview:self.composerSeparator];
 
+    self.inputPillView = [[UIView alloc] initWithFrame:CGRectZero];
+    self.inputPillView.backgroundColor = LunaSurfaceColor();
+    self.inputPillView.layer.cornerRadius = kLunaPillHeight / 2.0f;
+    [self.composerView addSubview:self.inputPillView];
+
     self.inputField = [[UITextField alloc] initWithFrame:CGRectZero];
-    self.inputField.backgroundColor = LunaColor(28.0f, 34.0f, 49.0f);
-    self.inputField.textColor = textColor;
-    self.inputField.font = [UIFont systemFontOfSize:19.0f];
-    self.inputField.placeholder = @"Digite sua mensagem";
+    self.inputField.backgroundColor = [UIColor clearColor];
+    self.inputField.textColor = LunaTextColor();
+    self.inputField.font = [UIFont systemFontOfSize:17.0f];
+    self.inputField.placeholder = @"Mensagem para a Luna...";
     self.inputField.borderStyle = UITextBorderStyleNone;
-    self.inputField.layer.cornerRadius = 10.0f;
-    self.inputField.layer.borderWidth = 1.0f;
-    self.inputField.layer.borderColor = borderColor.CGColor;
-    self.inputField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    self.inputField.contentVerticalAlignment = UIControlContentVerticalAlignmentCenter;
     self.inputField.returnKeyType = UIReturnKeySend;
     self.inputField.enablesReturnKeyAutomatically = YES;
     self.inputField.autocapitalizationType = UITextAutocapitalizationTypeSentences;
     self.inputField.autocorrectionType = UITextAutocorrectionTypeYes;
     self.inputField.delegate = self;
-    UIView *leftPadding = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 14.0f, 46.0f)];
+    if ([[[UIDevice currentDevice] systemVersion] floatValue] >= 7.0f) {
+        self.inputField.keyboardAppearance = UIKeyboardAppearanceDark;
+    }
+    if ([self.inputField respondsToSelector:@selector(setTintColor:)]) {
+        self.inputField.tintColor = LunaTextColor();
+    }
+    UIView *leftPadding = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 16.0f, kLunaPillHeight)];
     self.inputField.leftView = leftPadding;
     self.inputField.leftViewMode = UITextFieldViewModeAlways;
-    [self.composerView addSubview:self.inputField];
+    UIView *rightPadding = [[UIView alloc] initWithFrame:CGRectMake(0.0f, 0.0f, 8.0f, kLunaPillHeight)];
+    self.inputField.rightView = rightPadding;
+    self.inputField.rightViewMode = UITextFieldViewModeAlways;
+    [self.inputField addTarget:self action:@selector(inputTextChanged) forControlEvents:UIControlEventEditingChanged];
+    [self.inputPillView addSubview:self.inputField];
 
     self.sendButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.sendButton.backgroundColor = accentColor;
-    self.sendButton.layer.cornerRadius = 10.0f;
-    self.sendButton.titleLabel.font = [UIFont boldSystemFontOfSize:19.0f];
-    [self.sendButton setTitle:@"Enviar" forState:UIControlStateNormal];
-    [self.sendButton setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    [self.sendButton setTitleColor:LunaColor(210.0f, 224.0f, 255.0f) forState:UIControlStateHighlighted];
+    self.sendButton.backgroundColor = [UIColor whiteColor];
+    self.sendButton.layer.cornerRadius = kLunaSendSize / 2.0f;
+    self.sendButton.titleLabel.font = [UIFont boldSystemFontOfSize:20.0f];
+    [self.sendButton setTitle:@"↑" forState:UIControlStateNormal];
+    [self.sendButton setTitleColor:LunaColor(25.0f, 25.0f, 25.0f) forState:UIControlStateNormal];
+    [self.sendButton setTitleColor:LunaColor(90.0f, 90.0f, 90.0f) forState:UIControlStateHighlighted];
+    self.sendButton.accessibilityLabel = @"Enviar mensagem";
     [self.sendButton addTarget:self action:@selector(sendButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.composerView addSubview:self.sendButton];
+    [self.inputPillView addSubview:self.sendButton];
 
-    [self.view addSubview:self.composerView];
-
-    [self updateIdleStatus];
+    [self updateSendButtonState];
     [self layoutInterface];
+    self.lastLayoutWidth = self.view.bounds.size.width;
+    [self.tableView reloadData];
 
     NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
     [center addObserver:self selector:@selector(keyboardWillChangeFrame:) name:UIKeyboardWillShowNotification object:nil];
@@ -170,15 +539,24 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
 
 - (void)dealloc {
     [[NSNotificationCenter defaultCenter] removeObserver:self];
-    if (self.connection != nil) {
-        [self.connection cancel];
-        self.connection = nil;
-    }
+    NSURLConnection *activeConnection = self.connection;
+    self.connection = nil;
+    [activeConnection cancel];
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self scrollToBottomAnimated:NO];
 }
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [self layoutInterface];
+    CGFloat width = self.view.bounds.size.width;
+    if (fabsf(width - self.lastLayoutWidth) > 0.5f) {
+        self.lastLayoutWidth = width;
+        [self.tableView reloadData];
+    }
 }
 
 - (BOOL)shouldAutorotateToInterfaceOrientation:(UIInterfaceOrientation)interfaceOrientation {
@@ -189,58 +567,89 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     return UIInterfaceOrientationMaskAll;
 }
 
-#pragma mark - Layout
+- (void)didRotateFromInterfaceOrientation:(UIInterfaceOrientation)fromInterfaceOrientation {
+    [super didRotateFromInterfaceOrientation:fromInterfaceOrientation];
+    [self scrollToBottomAnimated:NO];
+}
+
+- (void)didReceiveMemoryWarning {
+    [super didReceiveMemoryWarning];
+    // A interface usa poucas subviews, sem imagens e com no maximo 200 mensagens.
+}
+
+#pragma mark - Layout e teclado
 
 - (void)layoutInterface {
     CGRect bounds = self.view.bounds;
     CGFloat width = bounds.size.width;
     CGFloat height = bounds.size.height;
-    CGFloat headerHeight = 70.0f;
 
-    self.headerView.frame = CGRectMake(0.0f, 0.0f, width, headerHeight);
-    self.headerSeparator.frame = CGRectMake(0.0f, headerHeight - 1.0f, width, 1.0f);
+    self.headerView.frame = CGRectMake(0.0f, 0.0f, width, kLunaHeaderHeight);
+    self.headerSeparator.frame = CGRectMake(0.0f, kLunaHeaderHeight - 1.0f, width, 1.0f);
+    CGFloat headerButtonY = floorf((kLunaHeaderHeight - kLunaHeaderButtonSize) / 2.0f);
+    self.newChatButton.frame = CGRectMake(6.0f, headerButtonY, kLunaHeaderButtonSize, kLunaHeaderButtonSize);
+    self.configButton.frame = CGRectMake(width - 6.0f - kLunaHeaderButtonSize,
+                                         headerButtonY,
+                                         kLunaHeaderButtonSize,
+                                         kLunaHeaderButtonSize);
+    self.titleLabel.frame = CGRectMake(60.0f, 0.0f, width - 120.0f, kLunaHeaderHeight);
 
-    UIFont *configFont = [UIFont boldSystemFontOfSize:16.0f];
-    CGSize configTextSize = [@"Configurar Servidor" sizeWithFont:configFont];
-    CGFloat configWidth = configTextSize.width + 32.0f;
-    if (configWidth < 190.0f) configWidth = 190.0f;
-    CGFloat configHeight = 42.0f;
-    self.configButton.frame = CGRectMake(width - 16.0f - configWidth, (headerHeight - configHeight) / 2.0f, configWidth, configHeight);
-
-    CGFloat textMaxWidth = width - configWidth - 56.0f;
-    self.titleLabel.frame = CGRectMake(20.0f, 10.0f, textMaxWidth, 32.0f);
-    CGSize titleSize = [@"Luna IA" sizeWithFont:self.titleLabel.font];
-    self.activityIndicator.frame = CGRectMake(20.0f + titleSize.width + 10.0f, 15.0f, 24.0f, 24.0f);
-    self.statusLabel.frame = CGRectMake(20.0f, 42.0f, textMaxWidth, 18.0f);
-
-    CGFloat composerHeight = 68.0f;
     CGFloat composerBottom = height - self.keyboardOverlap;
-    self.composerView.frame = CGRectMake(0.0f, composerBottom - composerHeight, width, composerHeight);
+    self.composerView.frame = CGRectMake(0.0f,
+                                         composerBottom - kLunaComposerHeight,
+                                         width,
+                                         kLunaComposerHeight);
     self.composerSeparator.frame = CGRectMake(0.0f, 0.0f, width, 1.0f);
 
-    CGFloat margin = 16.0f;
-    CGFloat spacing = 12.0f;
-    CGFloat sendWidth = 112.0f;
-    CGFloat fieldHeight = 46.0f;
-    CGFloat fieldY = (composerHeight - fieldHeight) / 2.0f + 0.5f;
-    self.sendButton.frame = CGRectMake(width - margin - sendWidth, fieldY, sendWidth, fieldHeight);
-    self.inputField.frame = CGRectMake(margin, fieldY, width - margin - sendWidth - spacing - margin, fieldHeight);
-
-    CGFloat chatTop = headerHeight + 10.0f;
-    CGFloat chatBottom = CGRectGetMinY(self.composerView.frame) - 10.0f;
-    if (chatBottom - chatTop < 80.0f) {
-        chatBottom = chatTop + 80.0f;
+    CGFloat pillX = kLunaSideMargin;
+    CGFloat pillWidth = width - (2.0f * pillX);
+    if (pillWidth < kLunaPillHeight) {
+        pillWidth = kLunaPillHeight;
     }
-    self.chatTextView.frame = CGRectMake(12.0f, chatTop, width - 24.0f, chatBottom - chatTop);
+    CGFloat pillY = floorf((kLunaComposerHeight - kLunaPillHeight) / 2.0f);
+    self.inputPillView.frame = CGRectMake(pillX, pillY, pillWidth, kLunaPillHeight);
+
+    CGFloat sendX = pillWidth - 4.0f - kLunaSendSize;
+    self.sendButton.frame = CGRectMake(sendX,
+                                       (kLunaPillHeight - kLunaSendSize) / 2.0f,
+                                       kLunaSendSize,
+                                       kLunaSendSize);
+    CGFloat fieldWidth = sendX - 2.0f;
+    if (fieldWidth < 0.0f) {
+        fieldWidth = 0.0f;
+    }
+    self.inputField.frame = CGRectMake(0.0f, 0.0f, fieldWidth, kLunaPillHeight);
+
+    CGFloat tableTop = kLunaHeaderHeight;
+    CGFloat tableBottom = CGRectGetMinY(self.composerView.frame);
+    CGFloat tableHeight = tableBottom - tableTop;
+    if (tableHeight < 0.0f) {
+        tableHeight = 0.0f;
+    }
+    self.tableView.frame = CGRectMake(0.0f, tableTop, width, tableHeight);
 }
 
 - (void)animateLayoutWithKeyboardInfo:(NSDictionary *)info {
     NSTimeInterval duration = [[info objectForKey:UIKeyboardAnimationDurationUserInfoKey] doubleValue];
-    UIViewAnimationCurve curve = (UIViewAnimationCurve)[[info objectForKey:UIKeyboardAnimationCurveUserInfoKey] integerValue];
-    UIViewAnimationOptions options = (UIViewAnimationOptions)(curve << 16) | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction;
-    [UIView animateWithDuration:duration delay:0.0 options:options animations:^{
-        [self layoutInterface];
-    } completion:nil];
+    if (duration <= 0.0) {
+        duration = 0.25;
+    }
+    NSInteger curveValue = [[info objectForKey:UIKeyboardAnimationCurveUserInfoKey] integerValue];
+    UIViewAnimationOptions options = UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction;
+    if (curveValue >= UIViewAnimationCurveEaseInOut && curveValue <= UIViewAnimationCurveLinear) {
+        options |= (UIViewAnimationOptions)(curveValue << 16);
+    } else {
+        options |= UIViewAnimationOptionCurveEaseInOut;
+    }
+    [UIView animateWithDuration:duration
+                          delay:0.0
+                        options:options
+                     animations:^{
+                         [self layoutInterface];
+                     }
+                     completion:^(BOOL finished) {
+                         [self scrollToBottomAnimated:NO];
+                     }];
 }
 
 - (void)keyboardWillChangeFrame:(NSNotification *)notification {
@@ -253,8 +662,12 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     CGRect keyboardInView = [self.view convertRect:keyboardFrame fromView:nil];
     CGFloat height = self.view.bounds.size.height;
     CGFloat overlap = height - CGRectGetMinY(keyboardInView);
-    if (overlap < 0.0f) overlap = 0.0f;
-    if (overlap > height) overlap = height;
+    if (overlap < 0.0f) {
+        overlap = 0.0f;
+    }
+    if (overlap > height) {
+        overlap = height;
+    }
     self.keyboardOverlap = overlap;
     [self animateLayoutWithKeyboardInfo:info];
 }
@@ -302,23 +715,6 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     return [self normalizedServerURLString:stored];
 }
 
-- (void)updateIdleStatus {
-    if (self.sending) {
-        return;
-    }
-    NSString *baseURL = [self configuredServerBaseURL];
-    if (baseURL == nil) {
-        self.statusLabel.text = @"Configure o servidor para começar";
-    } else {
-        NSString *display = baseURL;
-        NSRange schemeRange = [display rangeOfString:@"://"];
-        if (schemeRange.location != NSNotFound) {
-            display = [display substringFromIndex:schemeRange.location + schemeRange.length];
-        }
-        self.statusLabel.text = [@"Servidor: " stringByAppendingString:display];
-    }
-}
-
 - (void)showConfigAlertWithText:(NSString *)text message:(NSString *)message {
     NSString *currentText = text;
     if (currentText == nil) {
@@ -329,7 +725,7 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     }
     NSString *alertMessage = message;
     if (alertMessage == nil) {
-        alertMessage = @"Informe a URL do seu servidor no Render, por exemplo: https://seu-app.onrender.com";
+        alertMessage = @"Informe a URL do seu servidor, por exemplo: http://luna-ipad.uendersonisrael11.workers.dev";
     }
 
     UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Configurar Servidor"
@@ -343,7 +739,7 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     UITextField *field = [alert textFieldAtIndex:0];
     if (field != nil) {
         field.text = currentText;
-        field.placeholder = @"https://seu-app.onrender.com";
+        field.placeholder = @"http://seu-servidor";
         field.keyboardType = UIKeyboardTypeURL;
         field.autocapitalizationType = UITextAutocapitalizationTypeNone;
         field.autocorrectionType = UITextAutocorrectionTypeNo;
@@ -373,62 +769,126 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
 
     [[NSUserDefaults standardUserDefaults] setObject:normalized forKey:kLunaServerURLKey];
     [[NSUserDefaults standardUserDefaults] synchronize];
-    [self updateIdleStatus];
 }
 
 - (void)alertView:(UIAlertView *)alertView didDismissWithButtonIndex:(NSInteger)buttonIndex {
     if (alertView.tag == kLunaConfigAlertTag && self.pendingConfigText != nil) {
         NSString *raw = self.pendingConfigText;
         self.pendingConfigText = nil;
-        [self showConfigAlertWithText:raw message:@"URL inválida. Informe algo como https://seu-app.onrender.com"];
+        [self showConfigAlertWithText:raw message:@"URL inválida. Informe algo como http://seu-servidor"];
     }
+}
+
+#pragma mark - Tabela de mensagens
+
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    return (NSInteger)[self.messages count] + (self.sending ? 1 : 0);
+}
+
+- (CGFloat)tableView:(UITableView *)tableView heightForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.row >= (NSInteger)[self.messages count]) {
+        return kLunaTypingRowHeight;
+    }
+    LunaMessage *message = [self.messages objectAtIndex:indexPath.row];
+    return LunaMessageRowHeight(message.role, message.text, tableView.bounds.size.width);
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    if (indexPath.row >= (NSInteger)[self.messages count]) {
+        LunaTypingCell *cell = (LunaTypingCell *)[tableView dequeueReusableCellWithIdentifier:kLunaTypingCellIdentifier];
+        if (cell == nil) {
+            cell = [[LunaTypingCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                         reuseIdentifier:kLunaTypingCellIdentifier];
+        }
+        [cell startPulsing];
+        return cell;
+    }
+
+    LunaMessageCell *cell = (LunaMessageCell *)[tableView dequeueReusableCellWithIdentifier:kLunaMessageCellIdentifier];
+    if (cell == nil) {
+        cell = [[LunaMessageCell alloc] initWithStyle:UITableViewCellStyleDefault
+                                      reuseIdentifier:kLunaMessageCellIdentifier];
+    }
+    LunaMessage *message = [self.messages objectAtIndex:indexPath.row];
+    [cell configureWithMessage:message];
+    return cell;
 }
 
 #pragma mark - Conversa
 
-- (void)appendTranscriptText:(NSString *)text {
+- (void)trimMessagesIfNeeded {
+    while ([self.messages count] > kLunaMaxMessages) {
+        [self.messages removeObjectAtIndex:0];
+    }
+}
+
+- (void)addMessageWithRole:(LunaMessageRole)role text:(NSString *)text {
     if ([text length] == 0) {
         return;
     }
-    if ([self.transcriptText length] > 0) {
-        [self.transcriptText appendString:@"\n\n"];
-    }
-    [self.transcriptText appendString:text];
-    self.chatTextView.text = self.transcriptText;
-    [self scrollChatToBottom];
+    [self.messages addObject:[LunaMessage messageWithRole:role text:text]];
+    [self trimMessagesIfNeeded];
+    [self.tableView reloadData];
+    [self scrollToBottomAnimated:YES];
 }
 
-- (void)appendNotice:(NSString *)notice {
-    if ([notice length] == 0) {
+- (void)scrollToBottomAnimated:(BOOL)animated {
+    NSInteger rows = [self.tableView numberOfRowsInSection:0];
+    if (rows <= 0) {
         return;
     }
-    [self appendTranscriptText:[@"Aviso: " stringByAppendingString:notice]];
+    NSIndexPath *lastIndexPath = [NSIndexPath indexPathForRow:(rows - 1) inSection:0];
+    [self.tableView scrollToRowAtIndexPath:lastIndexPath
+                          atScrollPosition:UITableViewScrollPositionBottom
+                                  animated:animated];
 }
 
-- (void)scrollChatToBottom {
-    NSUInteger length = [self.chatTextView.text length];
-    if (length == 0) {
-        return;
-    }
-    [self.chatTextView scrollRangeToVisible:NSMakeRange(length - 1, 1)];
+- (void)updateSendButtonState {
+    NSString *text = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    BOOL canSend = ([text length] > 0) && !self.sending;
+    self.sendButton.enabled = canSend;
+    self.sendButton.alpha = canSend ? 1.0f : 0.35f;
+}
+
+- (void)inputTextChanged {
+    [self updateSendButtonState];
+}
+
+- (void)cancelCurrentRequest {
+    NSURLConnection *activeConnection = self.connection;
+    self.connection = nil;
+    [activeConnection cancel];
+    self.responseData = nil;
+    self.responseStatusCode = 0;
+}
+
+- (void)newChatButtonTapped {
+    [self.view endEditing:YES];
+    [self cancelCurrentRequest];
+    self.sending = NO;
+    [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
+    self.inputField.text = @"";
+    [self.messages removeAllObjects];
+    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
+                                                     text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
+    [self updateSendButtonState];
+    [self.tableView reloadData];
+    [self scrollToBottomAnimated:NO];
 }
 
 - (void)beginSending {
     self.sending = YES;
-    self.sendButton.enabled = NO;
-    self.sendButton.alpha = 0.55f;
-    self.statusLabel.text = @"Luna está respondendo...";
-    [self.activityIndicator startAnimating];
+    [self updateSendButtonState];
     [UIApplication sharedApplication].networkActivityIndicatorVisible = YES;
+    [self.tableView reloadData];
+    [self scrollToBottomAnimated:YES];
 }
 
 - (void)endSending {
     self.sending = NO;
-    self.sendButton.enabled = YES;
-    self.sendButton.alpha = 1.0f;
-    [self.activityIndicator stopAnimating];
     [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
-    [self updateIdleStatus];
+    [self updateSendButtonState];
+    [self.tableView reloadData];
 }
 
 - (void)sendButtonTapped {
@@ -462,7 +922,7 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
 
     NSURL *url = [NSURL URLWithString:[baseURL stringByAppendingString:@"/chat"]];
     if (url == nil) {
-        [self appendNotice:@"A URL configurada é inválida. Toque em Configurar Servidor."];
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"A URL configurada é inválida. Toque na engrenagem para configurar o servidor."];
         return;
     }
 
@@ -470,7 +930,7 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     NSError *jsonError = nil;
     NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
     if (body == nil) {
-        [self appendNotice:@"Não foi possível preparar a mensagem."];
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível preparar a mensagem."];
         return;
     }
 
@@ -484,9 +944,8 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     [request setHTTPBody:body];
 
     self.inputField.text = @"";
-    [self.inputField resignFirstResponder];
-
-    [self appendTranscriptText:[@"Você: " stringByAppendingString:message]];
+    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleUser text:message]];
+    [self trimMessagesIfNeeded];
     [self beginSending];
 
     self.responseStatusCode = 0;
@@ -495,7 +954,7 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     if (self.connection == nil) {
         self.responseData = nil;
         [self endSending];
-        [self appendNotice:@"Não foi possível iniciar a conexão com o servidor."];
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível iniciar a conexão com o servidor."];
     }
 }
 
@@ -509,6 +968,9 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
 #pragma mark - Resposta do servidor
 
 - (void)connection:(NSURLConnection *)connection didReceiveResponse:(NSURLResponse *)response {
+    if (connection != self.connection) {
+        return;
+    }
     if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
         self.responseStatusCode = [(NSHTTPURLResponse *)response statusCode];
     }
@@ -516,6 +978,9 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
 }
 
 - (void)connection:(NSURLConnection *)connection didReceiveData:(NSData *)data {
+    if (connection != self.connection) {
+        return;
+    }
     if (data != nil) {
         [self.responseData appendData:data];
     }
@@ -541,24 +1006,28 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     }
 
     if (statusCode >= 200 && statusCode < 300 && [resposta length] > 0) {
-        [self appendTranscriptText:[@"Luna: " stringByAppendingString:resposta]];
+        [self addMessageWithRole:LunaMessageRoleLuna text:resposta];
         return;
     }
 
     if ([erro length] > 0) {
-        [self appendNotice:erro];
+        [self addMessageWithRole:LunaMessageRoleNotice text:erro];
     } else if (statusCode == 404) {
-        [self appendNotice:@"Servidor não encontrado (HTTP 404). Verifique a URL configurada."];
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"Servidor não encontrado (HTTP 404). Verifique a URL configurada."];
     } else if (statusCode >= 400) {
-        [self appendNotice:[NSString stringWithFormat:@"O servidor respondeu com erro (HTTP %ld). Tente novamente.", (long)statusCode]];
+        [self addMessageWithRole:LunaMessageRoleNotice
+                            text:[NSString stringWithFormat:@"O servidor respondeu com erro (HTTP %ld). Tente novamente.", (long)statusCode]];
     } else if ([resposta length] == 0) {
-        [self appendNotice:@"O servidor enviou uma resposta inválida."];
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"O servidor enviou uma resposta inválida."];
     } else {
-        [self appendNotice:@"Não consegui responder agora. Tente novamente."];
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"Não consegui responder agora. Tente novamente."];
     }
 }
 
 - (void)connectionDidFinishLoading:(NSURLConnection *)connection {
+    if (connection != self.connection) {
+        return;
+    }
     NSData *data = self.responseData;
     NSInteger statusCode = self.responseStatusCode;
     self.connection = nil;
@@ -568,11 +1037,17 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
 }
 
 - (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error {
+    if (connection != self.connection) {
+        return;
+    }
     self.connection = nil;
     self.responseData = nil;
     [self endSending];
 
     NSInteger code = [error code];
+    if (code == NSURLErrorCancelled) {
+        return;
+    }
     NSString *message = nil;
     if (code == NSURLErrorTimedOut) {
         message = @"Tempo esgotado. O servidor pode estar iniciando; tente novamente.";
@@ -585,7 +1060,7 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     } else {
         message = @"Não foi possível conectar ao servidor. Verifique a URL configurada e tente novamente.";
     }
-    [self appendNotice:message];
+    [self addMessageWithRole:LunaMessageRoleNotice text:message];
 }
 
 @end

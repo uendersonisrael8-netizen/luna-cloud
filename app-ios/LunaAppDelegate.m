@@ -5,7 +5,7 @@
 
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     self.window = [[UIWindow alloc] initWithFrame:[[UIScreen mainScreen] bounds]];
-    self.window.backgroundColor = [UIColor colorWithRed:14.0f / 255.0f green:16.0f / 255.0f blue:23.0f / 255.0f alpha:1.0f];
+    self.window.backgroundColor = [UIColor colorWithRed:33.0f / 255.0f green:33.0f / 255.0f blue:33.0f / 255.0f alpha:1.0f];
 
     // No iOS 7+ a barra de status fica sobre o conteúdo; pedimos texto claro.
     if ([[[UIDevice currentDevice] systemVersion] floatValue] >= 7.0f) {

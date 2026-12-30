@@ -282,6 +282,11 @@ app.get('/health', function verificacaoDeSaude(req, res) {
   res.json({ ok: true, servico: 'luna-cloud' });
 });
 
+app.get('/ping', function pingLeve(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  res.json({ ok: true });
+});
+
 app.get('/favicon.ico', function semFavicon(req, res) {
   res.status(204).end();
 });

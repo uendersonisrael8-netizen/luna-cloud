@@ -161,8 +161,18 @@ node ponte-ipad.js
 
 Ela escuta em `http://0.0.0.0:8080` e imprime o endereço local para colocar no botão **Configurar Servidor** do app (sem `/chat`, ex.: `http://192.168.18.12:8080`). O PC e o iPad precisam estar na mesma rede Wi-Fi e o Node.js precisa ser permitido no firewall do Windows (rede privada). Sem argumento, o destino padrão é `https://luna-cloud-1sta.onrender.com`.
 
-**2. Na nuvem (sem PC ligado):** `cloudflare-worker.js` é um Cloudflare Worker pronto. No painel gratuito do Cloudflare:
+**2. Na nuvem (sem PC ligado):** `cloudflare-worker.js` é um Cloudflare Worker pronto, configurado em `wrangler.toml` com o nome `luna-ipad`. Para publicar:
 
-1. Acesse **Workers & Pages → Create → Create Worker**, dê um nome e clique em **Deploy**.
-2. Clique em **Edit code**, apague o código de exemplo, cole todo o conteúdo de `cloudflare-worker.js` (ajustando `TARGET_URL` para o endereço do seu serviço no Render, se necessário) e clique em **Deploy**.
-3. Copie a URL do Worker e use a versão **`http://`** dela (ex.: `http://SEU-WORKER.SEU-SUBDOMINIO.workers.dev`) no campo **Configurar Servidor** do app. Se o Cloudflare redirecionar para HTTPS, desative **Always Use HTTPS** no painel (ou use um domínio próprio no Worker com essa opção desligada).
+```bash
+npx wrangler login
+npx wrangler deploy
+```
+
+O Worker publicado fica em `http://luna-ipad.uendersonisrael11.workers.dev` (HTTP sem redirecionamento) e repassa as requisições para `https://luna-cloud-1sta.onrender.com`.
+
+### Hibernação do Render e respostas de emergência
+
+- Quando o Render está dormindo ou retorna status diferente de 200, HTML, JSON inválido/sem `resposta`, redirecionamento, falha de rede ou timeout, o Worker devolve **HTTP 200** com o JSON `{"resposta":"Estou acordando o servidor, mande sua mensagem novamente em 20 segundos!"}`. Assim o app do iPad não mostra "resposta inválida".
+- `GET /ping` no `server.js` responde `{"ok":true}` e é leve (não chama o Gemini).
+- O workflow `.github/workflows/keepalive.yml` pinga `https://luna-cloud-1sta.onrender.com/ping` a cada 5 minutos usando o cron gratuito do GitHub Actions em repositório público. Para disparar na hora: aba **Actions → Manter Render acordado → Run workflow**.
+- Alternativa com UptimeRobot (grátis): crie a conta, clique em **Add New Monitor → HTTP(s)**, use a URL `https://luna-cloud-1sta.onrender.com/ping`, intervalo **5 minutes**, salve. O monitor mantém o serviço acordado mesmo sem o GitHub Actions.

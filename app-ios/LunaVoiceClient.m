@@ -288,50 +288,29 @@ static void LunaVoiceOutputCallback(void *inUserData,
     }
 }
 
+// No iPad 1 (iOS 7) uma thread/CFRunLoop propria derrubava o app logo apos a
+// permissao. Por seguranca, todo o trabalho de voz roda na main thread via GCD
+// (assincrono, sem bloquear a UI); os NSStream e AudioQueue usam a run loop da
+// main, modelo comprovado no iOS 7. As helpers abaixo mantem as mesmas APIs para
+// o restante do codigo, mas agora despacham para a main queue.
 - (void)ensureVoiceThread {
-    dispatch_once(&_voiceThreadOnce, ^{
-        _voiceThreadStarted = YES;
-        _voiceThread = [[NSThread alloc] initWithTarget:self selector:@selector(voiceThreadMain) object:nil];
-        [_voiceThread setName:@"luna-voice"];
-        [_voiceThread start];
-    });
 }
 
 - (void)voiceThreadMain {
-    _voiceRunLoop = CFRunLoopGetCurrent();
-    CFRunLoopRun();
 }
 
 - (BOOL)hasVoiceThread {
-    return _voiceThreadStarted && _voiceRunLoop != NULL;
+    return NO;
 }
 
 - (void)performOnVoiceThread:(dispatch_block_t)block {
     if (block == nil) {
         return;
     }
-    if ([NSThread isMainThread] == NO && [NSThread currentThread] == _voiceThread) {
-        block();
-        return;
-    }
-    [self ensureVoiceThread];
-    int spins = 0;
-    while (_voiceRunLoop == NULL && spins < 200) {
-        usleep(1000);
-        spins += 1;
-    }
-    if (_voiceRunLoop == NULL) {
-        block();
-        return;
-    }
-    CFRunLoopPerformBlock(_voiceRunLoop, kCFRunLoopCommonModes, block);
-    CFRunLoopWakeUp(_voiceRunLoop);
+    dispatch_async(dispatch_get_main_queue(), block);
 }
 
 - (void)shutdownVoiceThread {
-    if (_voiceRunLoop != NULL) {
-        CFRunLoopStop(_voiceRunLoop);
-    }
 }
 
 - (void)cleanupNow {

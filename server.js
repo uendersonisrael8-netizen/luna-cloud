@@ -1346,8 +1346,9 @@ function iniciarSessaoDeVoz(ws, req) {
       const baseDebug = status === 429
         ? 'Muitas conversas de voz em pouco tempo. Aguarde alguns segundos e tente novamente.'
         : 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.';
+      const chaveHash = vozDebug ? crypto.createHash('sha256').update(GEMINI_API_KEY).digest('hex').slice(0, 8) : '';
       const sufixoDebug = vozDebug
-        ? ' [debug status=' + (status || 'sem status') + (estado.ultimoErroVoz ? ' erro=' + estado.ultimoErroVoz : '') + ' detalhe=' + detalhe + ']'
+        ? ' [debug status=' + (status || 'sem status') + ' chave=' + chaveHash + (estado.ultimoErroVoz ? ' erro=' + estado.ultimoErroVoz : '') + ' detalhe=' + detalhe + ']'
         : '';
       enviarJsonVoz(ws, { type: 'error', message: baseDebug + sufixoDebug });
       finalizarVoz('erro');

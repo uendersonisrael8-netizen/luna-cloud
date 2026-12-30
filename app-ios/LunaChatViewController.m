@@ -75,7 +75,6 @@ static UIColor *LunaColor(CGFloat r, CGFloat g, CGFloat b) {
     self.statusLabel.backgroundColor = [UIColor clearColor];
     self.statusLabel.textColor = mutedColor;
     self.statusLabel.font = [UIFont systemFontOfSize:14.0f];
-    self.statusLabel.lineBreakMode = UILineBreakModeTailTruncation;
     [self.headerView addSubview:self.statusLabel];
 
     self.activityIndicator = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleWhite];

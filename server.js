@@ -9,8 +9,9 @@ const { GoogleGenAI } = require('@google/genai');
 
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
-const MODELO = (process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite').trim();
-const NIVEL_RACIOCINIO = (process.env.GEMINI_THINKING_LEVEL || 'minimal').trim();
+// Modelo atual recomendado pelo Google para novas chaves.
+const MODELO = 'gemini-3.5-flash-lite';
+const NIVEL_RACIOCINIO = 'minimal';
 
 if (!GEMINI_API_KEY) {
   console.error('ERRO: GEMINI_API_KEY nao definida. Crie o arquivo .env localmente ou configure a variavel no Render.');

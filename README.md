@@ -5,7 +5,7 @@ API ponte para o Gemini + página de chat ultraleve, feita para rodar de graça 
 - **Backend:** Node.js 22+, Express, dotenv e `@google/genai`.
 - **Frontend:** um único HTML com CSS simples e JavaScript ES5 (`XMLHttpRequest`), sem bibliotecas, imagens ou fontes externas.
 - **Contexto:** cada sessão guarda as últimas **10 mensagens** (5 perguntas + 5 respostas) em memória.
-- **Modelo padrão:** `gemini-3.5-flash-lite` com raciocínio mínimo (rápido e adequado ao plano gratuito).
+- **Modelo:** `gemini-3.5-flash-lite` com raciocínio mínimo (rápido e adequado ao plano gratuito). O `gemini-2.5-flash` não está mais disponível para novas chaves (a API retorna HTTP 404 e recomenda o `gemini-3.5-flash-lite`).
 
 ## Estrutura
 
@@ -37,7 +37,7 @@ O arquivo `.env` local já deve conter:
 GEMINI_API_KEY=sua_chave_do_google_ai_studio
 ```
 
-Variáveis opcionais: `GEMINI_MODEL` (padrão `gemini-3.5-flash-lite`), `GEMINI_THINKING_LEVEL` (padrão `minimal`) e `PORT` (padrão `3000`).
+Variável opcional: `PORT` (padrão `3000`). O modelo usado na chamada ao Gemini é fixo em `gemini-3.5-flash-lite`.
 
 ## API
 
@@ -96,7 +96,6 @@ git push -u origin main
    - **Instance Type:** Free
 5. Em **Environment Variables**, adicione:
    - `GEMINI_API_KEY` = sua chave do Gemini (cole o valor; não envie o arquivo `.env`).
-   - Opcional: `GEMINI_MODEL` = `gemini-3.5-flash-lite`.
    - **Não** defina `PORT`: o Render injeta essa variável e o `server.js` já usa `process.env.PORT || 3000`.
 6. Clique em **Create Web Service** e aguarde o deploy. A aplicação ficará disponível em `https://SEU-SERVICO.onrender.com`.
 7. Teste abrindo a URL no computador e depois no iPad.

@@ -378,7 +378,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
 @interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
-@property (nonatomic, strong) UIButton *newChatButton;
+@property (nonatomic, strong) UIButton *composeButton;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *configButton;
 @property (nonatomic, strong) UIView *headerSeparator;
@@ -426,15 +426,15 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     self.headerView.backgroundColor = LunaBackgroundColor();
     [self.view addSubview:self.headerView];
 
-    self.newChatButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.newChatButton.backgroundColor = [UIColor clearColor];
-    self.newChatButton.titleLabel.font = [UIFont systemFontOfSize:30.0f];
-    [self.newChatButton setTitle:@"+" forState:UIControlStateNormal];
-    [self.newChatButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
-    [self.newChatButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
-    self.newChatButton.accessibilityLabel = @"Novo chat";
-    [self.newChatButton addTarget:self action:@selector(newChatButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.headerView addSubview:self.newChatButton];
+    self.composeButton = [UIButton buttonWithType:UIButtonTypeCustom];
+    self.composeButton.backgroundColor = [UIColor clearColor];
+    self.composeButton.titleLabel.font = [UIFont systemFontOfSize:30.0f];
+    [self.composeButton setTitle:@"+" forState:UIControlStateNormal];
+    [self.composeButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
+    [self.composeButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
+    self.composeButton.accessibilityLabel = @"Novo chat";
+    [self.composeButton addTarget:self action:@selector(composeButtonTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.headerView addSubview:self.composeButton];
 
     self.titleLabel = [[UILabel alloc] initWithFrame:CGRectZero];
     self.titleLabel.backgroundColor = [UIColor clearColor];
@@ -587,7 +587,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     self.headerView.frame = CGRectMake(0.0f, 0.0f, width, kLunaHeaderHeight);
     self.headerSeparator.frame = CGRectMake(0.0f, kLunaHeaderHeight - 1.0f, width, 1.0f);
     CGFloat headerButtonY = floorf((kLunaHeaderHeight - kLunaHeaderButtonSize) / 2.0f);
-    self.newChatButton.frame = CGRectMake(6.0f, headerButtonY, kLunaHeaderButtonSize, kLunaHeaderButtonSize);
+    self.composeButton.frame = CGRectMake(6.0f, headerButtonY, kLunaHeaderButtonSize, kLunaHeaderButtonSize);
     self.configButton.frame = CGRectMake(width - 6.0f - kLunaHeaderButtonSize,
                                          headerButtonY,
                                          kLunaHeaderButtonSize,
@@ -862,7 +862,7 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, CGFloa
     self.responseStatusCode = 0;
 }
 
-- (void)newChatButtonTapped {
+- (void)composeButtonTapped {
     [self.view endEditing:YES];
     [self cancelCurrentRequest];
     self.sending = NO;

@@ -835,6 +835,17 @@ static void LunaVoiceOutputCallback(void *inUserData,
     }
     self.responseCount += 1;
     LunaVoiceLogStep([NSString stringWithFormat:@"play: resposta #%lu - microfone mudo, audio da Luna chegando", (unsigned long)self.responseCount]);
+    // No iOS 7 o AudioQueue de saida fica "travado em running" apos a 1a fala e
+    // nao reproduz as seguintes. Em vez de reutilizar a instancia parada,
+    // destrói (liberando os 256 MB) e recria uma fila limpa a cada resposta.
+    if (self.responseCount > 1) {
+        LunaVoiceLogStep([NSString stringWithFormat:@"play: recriando AudioQueue de saida para resposta #%lu", (unsigned long)self.responseCount]);
+        [self disposeOutputQueue];
+        NSString *error = nil;
+        if (![self createOutputQueueWithError:&error]) {
+            LunaVoiceLogStep([NSString stringWithFormat:@"play: falha ao recriar saida: %@", error]);
+        }
+    }
     self.speaking = YES;
     // O iPad 1 nao tem cancelamento de eco confiavel no AudioQueue: enquanto
     // a Luna fala, o microfone continua capturando, mas nao e enviado ao

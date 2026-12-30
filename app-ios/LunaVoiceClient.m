@@ -15,6 +15,24 @@ static const NSUInteger kLunaVoiceMaxReconnects = 2;
 static const NSUInteger kLunaVoiceMaxPendingBytes = 48000; // ~1 s de audio pendente
 static const NSTimeInterval kLunaVoiceConnectTimeout = 15.0;
 
+// Formato PCM unico usado pela captura (16 kHz) e pela reproducao (24 kHz):
+// Linear PCM 16-bit signed integer, little-endian, mono (1 canal).
+// mBytesPerPacket/mBytesPerFrame = 2 garante o alinhamento byte a byte e evita
+// ruido/estourado por buffer desalinhado no AudioQueue.
+static AudioStreamBasicDescription LunaVoiceMakePCMFormat(Float64 sampleRate) {
+    AudioStreamBasicDescription format;
+    memset(&format, 0, sizeof(format));
+    format.mSampleRate = sampleRate;
+    format.mFormatID = kAudioFormatLinearPCM;
+    format.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
+    format.mBytesPerPacket = 2;
+    format.mFramesPerPacket = 1;
+    format.mBytesPerFrame = 2;
+    format.mChannelsPerFrame = 1;
+    format.mBitsPerChannel = 16;
+    return format;
+}
+
 static NSString *LunaVoiceBase64Encode(NSData *data) {
     if (data == nil || [data length] == 0) {
         return @"";
@@ -458,8 +476,12 @@ static void LunaVoiceOutputCallback(void *inUserData,
             }
             return NO;
         }
+        // Reafirma o alto-falante apos ativar: no iOS 7 sem isso o som pode sair
+        // abafado no fone/receptor interno em vez do alto-falante principal.
+        UInt32 routeAfter = kAudioSessionOverrideAudioRoute_Speaker;
+        AudioSessionSetProperty(kAudioSessionProperty_OverrideAudioRoute, sizeof(routeAfter), &routeAfter);
         _audioSessionActive = YES;
-        LunaVoiceLogStep(@"audio: sessao legada ativa (PlayAndRecord)");
+        LunaVoiceLogStep(@"audio: sessao legada ativa (PlayAndRecord + speaker)");
         return YES;
     }
     // iOS 8+: AVAudioSession moderna.
@@ -541,20 +563,10 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (_inputQueue != NULL) {
         return YES;
     }
-    AudioStreamBasicDescription format;
-    memset(&format, 0, sizeof(format));
-    format.mSampleRate = 16000.0;
-    format.mFormatID = kAudioFormatLinearPCM;
-    format.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
-    format.mBytesPerPacket = 2;
-    format.mFramesPerPacket = 1;
-    format.mBytesPerFrame = 2;
-    format.mChannelsPerFrame = 1;
-    format.mBitsPerChannel = 16;
-
-    // Captura de microfone em PCM 16 kHz mono int16, buffers pequenos (50 ms),
-    // o formato de menor consumo de RAM para o iPad 1 (256 MB). O AudioQueue
-    // roda na run loop da thread de voz, nunca na main.
+    // Captura de microfone em PCM 16 kHz mono int16 (mesmo formato da saida,
+    // apenas a taxa difere), buffers pequenos (50 ms), o formato de menor
+    // consumo de RAM para o iPad 1 (256 MB).
+    AudioStreamBasicDescription format = LunaVoiceMakePCMFormat(16000.0);
     LunaVoiceLogStep(@"mic: AudioQueueNewInput (16 kHz mono)");
     CFRunLoopRef runLoop = _voiceRunLoop != NULL ? _voiceRunLoop : CFRunLoopGetMain();
     OSStatus status = AudioQueueNewInput(&format,
@@ -641,17 +653,9 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (_outputQueue != NULL) {
         return YES;
     }
-    AudioStreamBasicDescription format;
-    memset(&format, 0, sizeof(format));
-    format.mSampleRate = 24000.0;
-    format.mFormatID = kAudioFormatLinearPCM;
-    format.mFormatFlags = kLinearPCMFormatFlagIsSignedInteger | kLinearPCMFormatFlagIsPacked;
-    format.mBytesPerPacket = 2;
-    format.mFramesPerPacket = 1;
-    format.mBytesPerFrame = 2;
-    format.mChannelsPerFrame = 1;
-    format.mBitsPerChannel = 16;
-
+    // Reproducao em PCM 24 kHz mono int16 (mesmo formato da captura, apenas a
+    // taxa difere), alinhado ao que o servidor envia (VOZ_TAXA_SAIDA=24000).
+    AudioStreamBasicDescription format = LunaVoiceMakePCMFormat(24000.0);
     CFRunLoopRef runLoop = _voiceRunLoop != NULL ? _voiceRunLoop : CFRunLoopGetMain();
     OSStatus status = AudioQueueNewOutput(&format,
                                           LunaVoiceOutputCallback,

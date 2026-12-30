@@ -2,6 +2,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <dispatch/dispatch.h>
 #import <math.h>
+#import <stdlib.h>
 
 static NSString * const kLunaServerURLKey = @"LunaServerURL";
 static NSString * const kLunaMessageCellIdentifier = @"LunaMessageCell";
@@ -223,11 +224,41 @@ static NSString *LunaBase64String(NSData *data) {
     if ([data respondsToSelector:@selector(base64EncodedStringWithOptions:)]) {
         return [data base64EncodedStringWithOptions:0];
     }
-    // iPad 1 roda no maximo iOS 5.1.1, anterior ao metodo com options.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-    return [data base64EncodedString];
-#pragma clang diagnostic pop
+    // iPad 1 roda no maximo iOS 5.1.1: codificador Base64 proprio, sem APIs do iOS 7.
+    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    NSUInteger length = [data length];
+    NSUInteger outputLength = ((length + 2) / 3) * 4;
+    char *output = (char *)malloc(outputLength);
+    if (output == NULL) {
+        return nil;
+    }
+    const unsigned char *bytes = (const unsigned char *)[data bytes];
+    NSUInteger i = 0;
+    NSUInteger o = 0;
+    while (i + 2 < length) {
+        unsigned int n = ((unsigned int)bytes[i] << 16) | ((unsigned int)bytes[i + 1] << 8) | (unsigned int)bytes[i + 2];
+        output[o++] = table[(n >> 18) & 63];
+        output[o++] = table[(n >> 12) & 63];
+        output[o++] = table[(n >> 6) & 63];
+        output[o++] = table[n & 63];
+        i += 3;
+    }
+    if (i < length) {
+        BOOL hasSecond = (i + 1 < length);
+        unsigned int n = (unsigned int)bytes[i] << 16;
+        if (hasSecond) {
+            n |= (unsigned int)bytes[i + 1] << 8;
+        }
+        output[o++] = table[(n >> 18) & 63];
+        output[o++] = table[(n >> 12) & 63];
+        output[o++] = hasSecond ? table[(n >> 6) & 63] : (char)'=';
+        output[o++] = (char)'=';
+    }
+    NSString *encoded = [[NSString alloc] initWithBytes:output
+                                                 length:outputLength
+                                               encoding:NSASCIIStringEncoding];
+    free(output);
+    return encoded;
 }
 
 #pragma mark - Modelo e celulas

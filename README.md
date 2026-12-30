@@ -146,3 +146,22 @@ make package FINALPACKAGE=1
 ```
 
 O IPA gerado pelo Theos é assinado apenas com assinatura ad-hoc (`ldid`). Para instalar no iPad 1, use um iPad com jailbreak/AppSync ou assine o IPA com seu certificado antes de instalar.
+
+### Ponte HTTP para iOS 7 (TLS antigo)
+
+O iPad 1 / iOS 7 não consegue negociar TLS 1.2/1.3 com o Render. Há duas pontes HTTP → HTTPS prontas:
+
+**1. Na rede local (PC ligado):** `ponte-ipad.js` usa somente módulos nativos do Node.js.
+
+```bash
+node ponte-ipad.js https://SEU-SERVICO.onrender.com
+# ou: TARGET_URL=https://SEU-SERVICO.onrender.com node ponte-ipad.js
+```
+
+Ela escuta em `http://0.0.0.0:8080` e imprime o endereço local para colocar no botão **Configurar Servidor** do app (sem `/chat`, ex.: `http://192.168.18.12:8080`). O PC e o iPad precisam estar na mesma rede Wi-Fi e o Node.js precisa ser permitido no firewall do Windows (rede privada). Sem argumento, o destino padrão é `https://onrender.com`.
+
+**2. Na nuvem (sem PC ligado):** `cloudflare-worker.js` é um Cloudflare Worker pronto. No painel gratuito do Cloudflare:
+
+1. Acesse **Workers & Pages → Create → Create Worker**, dê um nome e clique em **Deploy**.
+2. Clique em **Edit code**, apague o código de exemplo, cole todo o conteúdo de `cloudflare-worker.js` (ajustando `TARGET_URL` para o endereço do seu serviço no Render, se necessário) e clique em **Deploy**.
+3. Copie a URL do Worker e use a versão **`http://`** dela (ex.: `http://SEU-WORKER.SEU-SUBDOMINIO.workers.dev`) no campo **Configurar Servidor** do app. Se o Cloudflare redirecionar para HTTPS, desative **Always Use HTTPS** no painel (ou use um domínio próprio no Worker com essa opção desligada).

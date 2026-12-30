@@ -1121,6 +1121,7 @@ function iniciarSessaoDeVoz(ws, req) {
     urlUpgrade = null;
   }
   const handleInicial = urlUpgrade ? handleResumoValido(urlUpgrade.searchParams.get('resume') || '') : '';
+  const vozDebug = !!(urlUpgrade && urlUpgrade.searchParams.get('debug') === '1');
   const historicoTexto = contextoTextoDaSessao(req);
 
   const estado = {
@@ -1295,6 +1296,7 @@ function iniciarSessaoDeVoz(ws, req) {
           onerror: function (erro) {
             if (estado.finalizado || geracao !== estado.geracao) return;
             const detalhe = sanitizarDetalhe(erro && erro.message ? erro.message : String(erro));
+            estado.ultimoErroVoz = detalhe;
             console.warn('[Luna] Erro na sessão de voz: ' + detalhe);
           },
           onclose: function () {
@@ -1341,12 +1343,13 @@ function iniciarSessaoDeVoz(ws, req) {
         agendarReconexaoVoz();
         return;
       }
-      enviarJsonVoz(ws, {
-        type: 'error',
-        message: status === 429
-          ? 'Muitas conversas de voz em pouco tempo. Aguarde alguns segundos e tente novamente.'
-          : 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.'
-      });
+      const baseDebug = status === 429
+        ? 'Muitas conversas de voz em pouco tempo. Aguarde alguns segundos e tente novamente.'
+        : 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.';
+      const sufixoDebug = vozDebug
+        ? ' [debug status=' + (status || 'sem status') + (estado.ultimoErroVoz ? ' erro=' + estado.ultimoErroVoz : '') + ' detalhe=' + detalhe + ']'
+        : '';
+      enviarJsonVoz(ws, { type: 'error', message: baseDebug + sufixoDebug });
       finalizarVoz('erro');
     }
   }

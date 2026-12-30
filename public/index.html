@@ -1,0 +1,201 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="format-detection" content="telephone=no">
+<title>Luna</title>
+<style>
+html, body { margin: 0; padding: 0; background-color: #0e1116; color: #f1f4f8; }
+body { font-family: Helvetica, Arial, sans-serif; font-size: 17px; line-height: 1.45; -webkit-text-size-adjust: 100%; }
+.pagina { width: 94%; max-width: 680px; margin: 0 auto; padding: 10px 0 24px 0; }
+.topo { border-bottom: 1px solid #2c3442; padding: 8px 0 10px 0; margin-bottom: 12px; }
+h1 { font-size: 26px; margin: 0; }
+.topo p { margin: 2px 0 0 0; color: #aab4c3; font-size: 14px; }
+#mensagens { min-height: 120px; margin-bottom: 14px; }
+.msg { margin: 0 0 10px 0; padding: 10px 12px; border-left: 4px solid #6ea8ff; background-color: #1a2230; color: #f1f4f8; word-wrap: break-word; }
+.msg.usuario { border-left-color: #7bd88f; background-color: #1d2a22; }
+.rotulo { display: block; margin: 0 0 6px 0; color: #c8d1de; font-size: 15px; }
+.campo, .botao { -webkit-box-sizing: border-box; box-sizing: border-box; }
+.campo { display: block; width: 100%; padding: 12px; margin: 0 0 10px 0; background-color: #151a22; color: #f1f4f8; border: 1px solid #465268; font-family: Helvetica, Arial, sans-serif; font-size: 18px; line-height: 1.3; }
+.botao { display: block; width: 100%; min-height: 52px; padding: 12px 10px; margin: 0 0 10px 0; background-color: #2f6fd6; color: #ffffff; border: 0; font-family: Helvetica, Arial, sans-serif; font-size: 19px; font-weight: bold; text-align: center; cursor: pointer; }
+.botao.secundario { background-color: #2a3342; color: #e6ecf5; }
+.botao[disabled] { background-color: #3b4657; color: #aeb8c7; }
+.status { min-height: 22px; margin: 4px 0 0 0; color: #ffc4c4; font-size: 15px; }
+.dica { margin: 8px 0 0 0; color: #8f9bad; font-size: 13px; text-align: center; }
+</style>
+</head>
+<body>
+<div class="pagina">
+  <div class="topo">
+    <h1>Luna</h1>
+    <p>Assistente rápida e direta</p>
+  </div>
+  <div id="mensagens">
+    <div class="msg luna">Olá! Eu sou a Luna. Como posso ajudar?</div>
+  </div>
+  <form id="formulario" action="/chat" method="post">
+    <label class="rotulo" for="pergunta">Sua mensagem</label>
+    <input class="campo" id="pergunta" name="mensagem" type="text" maxlength="2000" autocomplete="off" autocorrect="off" autocapitalize="sentences">
+    <button class="botao" id="enviar" type="submit">Enviar</button>
+    <button class="botao secundario" id="limpar" type="button">Nova conversa</button>
+    <div class="status" id="status"></div>
+  </form>
+  <p class="dica">Respostas em texto simples, sem Markdown.</p>
+</div>
+<script>
+(function () {
+  'use strict';
+
+  var formulario = document.getElementById('formulario');
+  var campo = document.getElementById('pergunta');
+  var botaoEnviar = document.getElementById('enviar');
+  var botaoLimpar = document.getElementById('limpar');
+  var mensagens = document.getElementById('mensagens');
+  var status = document.getElementById('status');
+  var ocupado = false;
+
+  function rolarParaFim() {
+    var altura = document.body.scrollHeight;
+    if (document.documentElement && document.documentElement.scrollHeight > altura) {
+      altura = document.documentElement.scrollHeight;
+    }
+    window.scrollTo(0, altura);
+  }
+
+  function adicionarMensagem(texto, classe) {
+    var bloco = document.createElement('div');
+    var linhas = String(texto).split('\n');
+    var i;
+    bloco.className = 'msg ' + classe;
+    for (i = 0; i < linhas.length; i += 1) {
+      if (i > 0) {
+        bloco.appendChild(document.createElement('br'));
+      }
+      bloco.appendChild(document.createTextNode(linhas[i]));
+    }
+    mensagens.appendChild(bloco);
+    rolarParaFim();
+  }
+
+  function definirStatus(texto) {
+    status.innerHTML = '';
+    if (texto) {
+      status.appendChild(document.createTextNode(texto));
+    }
+  }
+
+  function definirOcupado(valor) {
+    ocupado = valor;
+    botaoEnviar.disabled = valor;
+    botaoEnviar.innerHTML = valor ? 'Aguarde...' : 'Enviar';
+  }
+
+  function enviar() {
+    var texto = campo.value;
+    var corpo;
+    var xhr;
+    var temporizador;
+    var respondido = false;
+
+    if (ocupado) {
+      return;
+    }
+
+    texto = texto.replace(/^\s+|\s+$/g, '');
+    if (!texto) {
+      definirStatus('Digite uma mensagem antes de enviar.');
+      campo.focus();
+      return;
+    }
+    if (texto.length > 2000) {
+      definirStatus('Mensagem muito longa. Use até 2000 caracteres.');
+      return;
+    }
+
+    adicionarMensagem(texto, 'usuario');
+    definirStatus('');
+    definirOcupado(true);
+    campo.value = '';
+
+    xhr = window.XMLHttpRequest ? new XMLHttpRequest() : new ActiveXObject('Microsoft.XMLHTTP');
+    corpo = '{"mensagem":' + JSON.stringify(texto) + '}';
+
+    temporizador = setTimeout(function () {
+      if (respondido) {
+        return;
+      }
+      respondido = true;
+      try {
+        xhr.abort();
+      } catch (ignorado) {}
+      definirOcupado(false);
+      definirStatus('A Luna demorou para responder. Tente novamente.');
+      rolarParaFim();
+    }, 50000);
+
+    xhr.onreadystatechange = function () {
+      var dados;
+      var mensagem;
+
+      if (xhr.readyState !== 4 || respondido) {
+        return;
+      }
+      respondido = true;
+      clearTimeout(temporizador);
+      definirOcupado(false);
+
+      if (xhr.status === 200) {
+        try {
+          dados = JSON.parse(xhr.responseText);
+        } catch (erro) {
+          dados = null;
+        }
+        if (dados && typeof dados.resposta === 'string' && dados.resposta !== '') {
+          adicionarMensagem(dados.resposta, 'luna');
+          rolarParaFim();
+          return;
+        }
+        definirStatus('Recebi uma resposta inválida. Tente novamente.');
+        rolarParaFim();
+        return;
+      }
+
+      mensagem = 'Não consegui responder agora. Verifique a conexão e tente novamente.';
+      if (xhr.status !== 0) {
+        try {
+          dados = JSON.parse(xhr.responseText);
+          if (dados && typeof dados.erro === 'string' && dados.erro !== '') {
+            mensagem = dados.erro;
+          }
+        } catch (erro2) {}
+      }
+      definirStatus(mensagem);
+      rolarParaFim();
+    };
+
+    xhr.open('POST', '/chat', true);
+    xhr.setRequestHeader('Content-Type', 'application/json');
+
+    try {
+      xhr.send(corpo);
+    } catch (erroEnvio) {
+      respondido = true;
+      clearTimeout(temporizador);
+      definirOcupado(false);
+      definirStatus('Não consegui enviar a mensagem. Tente novamente.');
+    }
+  }
+
+  formulario.onsubmit = function () {
+    enviar();
+    return false;
+  };
+
+  botaoLimpar.onclick = function () {
+    window.location.href = '/?novo=1';
+  };
+}());
+</script>
+</body>
+</html>

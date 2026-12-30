@@ -1,0 +1,119 @@
+# Luna Cloud
+
+API ponte para o Gemini + página de chat ultraleve, feita para rodar de graça no Render.com e abrir no Safari de iPads antigos (iOS 5 / iOS 7, 256 MB de RAM).
+
+- **Backend:** Node.js 22+, Express, dotenv e `@google/genai`.
+- **Frontend:** um único HTML com CSS simples e JavaScript ES5 (`XMLHttpRequest`), sem bibliotecas, imagens ou fontes externas.
+- **Contexto:** cada sessão guarda as últimas **10 mensagens** (5 perguntas + 5 respostas) em memória.
+- **Modelo padrão:** `gemini-3.5-flash-lite` com raciocínio mínimo (rápido e adequado ao plano gratuito).
+
+## Estrutura
+
+```text
+luna-cloud/
+  public/index.html   interface do chat (HTML + CSS + JS ES5)
+  server.js           servidor Express, rotas e integração com o Gemini
+  .env                sua chave local (IGNORADO pelo Git)
+  .env.example        modelo de exemplo para o GitHub
+  .gitignore          ignora node_modules e .env
+  package.json
+  README.md
+```
+
+## Rodar localmente
+
+Requisitos: Node.js 22 ou mais recente.
+
+```bash
+npm install
+npm start
+```
+
+Abra `http://localhost:3000`.
+
+O arquivo `.env` local já deve conter:
+
+```env
+GEMINI_API_KEY=sua_chave_do_google_ai_studio
+```
+
+Variáveis opcionais: `GEMINI_MODEL` (padrão `gemini-3.5-flash-lite`), `GEMINI_THINKING_LEVEL` (padrão `minimal`) e `PORT` (padrão `3000`).
+
+## API
+
+### `POST /chat`
+
+Recebe:
+
+```json
+{ "mensagem": "Olá, Luna!" }
+```
+
+Responde:
+
+```json
+{ "resposta": "Olá! Como posso ajudar?" }
+```
+
+A resposta vem em texto simples, sem Markdown, com limite de 2.000 caracteres por mensagem. O histórico fica em memória por sessão (identificada por cookie `HttpOnly` na página web; chamadas diretas sem cookie usam uma sessão anônima compartilhada) e é apagado quando o serviço reinicia ou hiberna.
+
+Exemplo com `curl`:
+
+```bash
+curl -X POST http://localhost:3000/chat \
+  -H "Content-Type: application/json" \
+  -d "{\"mensagem\":\"Olá, Luna!\"}"
+```
+
+### Outras rotas
+
+- `GET /` — interface do chat.
+- `GET /?novo=1` — inicia uma nova conversa (novo cookie de sessão).
+- `GET /health` — verificação simples de saúde (`{ "ok": true }`).
+
+## Subir para o GitHub
+
+O repositório local já está inicializado e com o primeiro commit feito. Crie um repositório **vazio** chamado `luna-cloud` no GitHub (sem README, sem .gitignore) e rode dentro da pasta `luna-cloud`:
+
+```bash
+git remote add origin https://github.com/SEU_USUARIO/luna-cloud.git
+git push -u origin main
+```
+
+> Confirme que o `.env` nunca aparece no `git status` nem no GitHub. A chave deve existir apenas no seu computador e nas variáveis de ambiente do Render.
+
+## Publicar no Render.com (plano gratuito)
+
+1. Crie uma conta em [render.com](https://render.com) e entre com o GitHub.
+2. Clique em **New +** → **Web Service**.
+3. Escolha o repositório `luna-cloud` no GitHub.
+4. Preencha:
+   - **Language/Runtime:** Node
+   - **Branch:** `main`
+   - **Root Directory:** deixe vazio
+   - **Build Command:** `npm install`
+   - **Start Command:** `npm start`
+   - **Instance Type:** Free
+5. Em **Environment Variables**, adicione:
+   - `GEMINI_API_KEY` = sua chave do Gemini (cole o valor; não envie o arquivo `.env`).
+   - Opcional: `GEMINI_MODEL` = `gemini-3.5-flash-lite`.
+   - **Não** defina `PORT`: o Render injeta essa variável e o `server.js` já usa `process.env.PORT || 3000`.
+6. Clique em **Create Web Service** e aguarde o deploy. A aplicação ficará disponível em `https://SEU-SERVICO.onrender.com`.
+7. Teste abrindo a URL no computador e depois no iPad.
+
+Observações do plano gratuito: o serviço hiberna após um período sem acesso (a primeira requisição seguinte pode demorar até cerca de 1 minuto) e o histórico em memória é perdido ao hibernar, reiniciar ou fazer um novo deploy.
+
+## Cloudflare: TLS 1.0 para o Safari antigo (iOS 7)
+
+O endereço padrão `*.onrender.com` usa TLS moderno e não permite escolher TLS 1.0. Para controlar isso, use um domínio próprio atrás do Cloudflare (plano gratuito):
+
+1. No Render, abra seu serviço → **Settings** → **Custom Domains** e adicione seu domínio (ex.: `luna.seudominio.com`).
+2. No Cloudflare, adicione o domínio, aponte os servidores DNS do registrador para os nameservers do Cloudflare e crie um registro **CNAME** para `SEU-SERVICO.onrender.com` com a nuvem laranja (**Proxied**).
+3. No painel do Cloudflare, vá em **SSL/TLS → Overview** e selecione **Full (strict)**.
+4. Vá em **SSL/TLS → Edge Certificates**.
+5. Em **Minimum TLS Version**, selecione **TLS 1.0**.
+6. Aguarde o certificado da borda ficar ativo (pode levar alguns minutos) e abra `https://luna.seudominio.com` no iPad.
+
+Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema costuma ser a cadeia de certificados: em **SSL/TLS → Edge Certificates**, troque a Certificate Authority (CA) do certificado Universal para **Google Trust Services** (mais compatível com aparelhos antigos) e aguarde a reemissão. O Cloudflare não consegue aplicar TLS 1.0 ao subdomínio `onrender.com`; é necessário o domínio próprio com proxy ativo.
+
+> Segurança: TLS 1.0 é obsoleto. Ative-o apenas se precisar mesmo do iPad antigo e não use esse domínio para dados sensíveis. Se um dia o iPad deixar de ser usado, volte a Minimum TLS Version para **TLS 1.2** ou superior.

@@ -216,7 +216,9 @@ static void LunaVoiceLogStep(NSString *step) {
 @property (nonatomic, assign) BOOL speaking;
 @property (nonatomic, assign) BOOL suppressInput;
 @property (nonatomic, assign) BOOL turnCompletePending;
+@property (nonatomic, assign) NSUInteger responseCount;
 
+- (void)ensureOutputQueueRunning;
 - (void)handleInputBuffer:(AudioQueueBufferRef)buffer queue:(AudioQueueRef)queue;
 - (void)handleOutputBuffer:(AudioQueueBufferRef)buffer queue:(AudioQueueRef)queue;
 - (void)invalidateTimers;
@@ -716,6 +718,21 @@ static void LunaVoiceOutputCallback(void *inUserData,
     }
 }
 
+// Garante que o AudioQueue de saida esteja rodando antes/depois de enfileirar.
+// No iPad 1 (iOS 7), apos a 1a fala a fila para sozinha (underrun); sem este
+// re-start a 2a resposta de audio nunca toca. Loga o inicio da reproducao.
+- (void)ensureOutputQueueRunning {
+    if (_outputQueue == NULL) {
+        return;
+    }
+    UInt32 running = 0;
+    UInt32 runningSize = (UInt32)sizeof(running);
+    if (AudioQueueGetProperty(_outputQueue, kAudioQueueProperty_IsRunning, &running, &runningSize) == noErr && running == 0) {
+        OSStatus s = AudioQueueStart(_outputQueue, NULL);
+        LunaVoiceLogStep([NSString stringWithFormat:@"play: AudioQueueStart resposta#%lu status=%d", (unsigned long)self.responseCount, (int)s]);
+    }
+}
+
 - (void)pumpOutputForce:(BOOL)force {
     if (self.stopped || _outputQueue == NULL || _pendingOutput == nil) {
         return;
@@ -773,13 +790,7 @@ static void LunaVoiceOutputCallback(void *inUserData,
             }
         }
     }
-    if (_outputQueue != NULL) {
-        UInt32 running = 0;
-        UInt32 runningSize = (UInt32)sizeof(running);
-        if (AudioQueueGetProperty(_outputQueue, kAudioQueueProperty_IsRunning, &running, &runningSize) == noErr && running == 0) {
-            AudioQueueStart(_outputQueue, NULL);
-        }
-    }
+    [self ensureOutputQueueRunning];
 }
 
 - (void)enqueuePlaybackData:(NSData *)pcm {
@@ -789,6 +800,9 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (_outputQueue == NULL || _pendingOutput == nil) {
         return;
     }
+    // Re-start defensivo antes de enfileirar: garante que a 2a+ resposta toque
+    // mesmo se a fila tera parado apos a fala anterior.
+    [self ensureOutputQueueRunning];
     [_pendingOutput appendData:pcm];
     // Limita atraso maximo em cerca de 1 segundo de audio pendente.
     if ([_pendingOutput length] > kLunaVoiceMaxPendingBytes) {
@@ -819,6 +833,8 @@ static void LunaVoiceOutputCallback(void *inUserData,
     if (self.speaking) {
         return;
     }
+    self.responseCount += 1;
+    LunaVoiceLogStep([NSString stringWithFormat:@"play: resposta #%lu - microfone mudo, audio da Luna chegando", (unsigned long)self.responseCount]);
     self.speaking = YES;
     // O iPad 1 nao tem cancelamento de eco confiavel no AudioQueue: enquanto
     // a Luna fala, o microfone continua capturando, mas nao e enviado ao
@@ -884,6 +900,7 @@ static void LunaVoiceOutputCallback(void *inUserData,
         return;
     }
     self.suppressInput = NO;
+    LunaVoiceLogStep([NSString stringWithFormat:@"play: resposta #%lu terminou, microfone destravado (ouvindo novamente)", (unsigned long)self.responseCount]);
     LunaVoiceClient *self0 = self;
     [self onMain:^{
         if (self0.stopped) {

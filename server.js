@@ -1121,7 +1121,6 @@ function iniciarSessaoDeVoz(ws, req) {
     urlUpgrade = null;
   }
   const handleInicial = urlUpgrade ? handleResumoValido(urlUpgrade.searchParams.get('resume') || '') : '';
-  const vozDebug = !!(urlUpgrade && urlUpgrade.searchParams.get('debug') === '1');
   const historicoTexto = contextoTextoDaSessao(req);
 
   const estado = {
@@ -1296,7 +1295,6 @@ function iniciarSessaoDeVoz(ws, req) {
           onerror: function (erro) {
             if (estado.finalizado || geracao !== estado.geracao) return;
             const detalhe = sanitizarDetalhe(erro && erro.message ? erro.message : String(erro));
-            estado.ultimoErroVoz = detalhe;
             console.warn('[Luna] Erro na sessão de voz: ' + detalhe);
           },
           onclose: function () {
@@ -1343,14 +1341,13 @@ function iniciarSessaoDeVoz(ws, req) {
         agendarReconexaoVoz();
         return;
       }
-      const baseDebug = status === 429
-        ? 'Muitas conversas de voz em pouco tempo. Aguarde alguns segundos e tente novamente.'
-        : 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.';
-      const chaveHash = vozDebug ? crypto.createHash('sha256').update(GEMINI_API_KEY).digest('hex').slice(0, 8) : '';
-      const sufixoDebug = vozDebug
-        ? ' [debug status=' + (status || 'sem status') + ' chave=' + chaveHash + (estado.ultimoErroVoz ? ' erro=' + estado.ultimoErroVoz : '') + ' detalhe=' + detalhe + ']'
-        : '';
-      enviarJsonVoz(ws, { type: 'error', message: baseDebug + sufixoDebug });
+      let mensagemErro = 'Não foi possível iniciar a conversa por voz agora. Tente novamente em instantes.';
+      if (status === 429) {
+        mensagemErro = 'Muitas conversas de voz em pouco tempo. Aguarde alguns segundos e tente novamente.';
+      } else if (/exceeded your current quota|quota.*exceeded|billing details/i.test(detalhe)) {
+        mensagemErro = 'O limite de uso da conversa por voz desta chave foi atingido no Google. Verifique o plano, billing e quota da Gemini Live API no Google AI Studio e tente novamente.';
+      }
+      enviarJsonVoz(ws, { type: 'error', message: mensagemErro });
       finalizarVoz('erro');
     }
   }

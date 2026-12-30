@@ -1,0 +1,9 @@
+Package: com.uenderson.lunaia
+Name: Luna IA
+Version: 1.0
+Architecture: iphoneos-arm
+Description: Cliente de chat nativo para o servidor Luna Cloud.
+Maintainer: Uenderson Israel
+Author: Uenderson Israel
+Section: Applications
+Depends: firmware (>= 5.1)

@@ -5,3 +5,9 @@ node_modules
 npm-debug.log*
 *.log
 .DS_Store
+
+# Artefatos de build do Theos / iOS
+.theos/
+packages/
+*.ipa
+app-ios/obj/

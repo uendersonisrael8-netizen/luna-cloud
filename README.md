@@ -11,11 +11,20 @@ API ponte para o Gemini + página de chat ultraleve, feita para rodar de graça 
 
 ```text
 luna-cloud/
-  public/index.html   interface do chat (HTML + CSS + JS ES5)
-  server.js           servidor Express, rotas e integração com o Gemini
-  .env                sua chave local (IGNORADO pelo Git)
-  .env.example        modelo de exemplo para o GitHub
-  .gitignore          ignora node_modules e .env
+  public/index.html          interface do chat (HTML + CSS + JS ES5)
+  server.js                  servidor Express, rotas e integração com o Gemini
+  app-ios/                   app nativo Objective-C (Theos, iPad 1 / iOS 5.1+)
+    Makefile                 alvo armv7, SDK 7.1, pacote IPA
+    control                  metadados do pacote
+    main.m                   ponto de entrada
+    LunaAppDelegate.*        janela e inicialização
+    LunaChatViewController.* tela de chat e configuração do servidor
+    Resources/Info.plist     configurações do app (sem Storyboards)
+    Resources/Icon-*.png     ícones do app
+  .github/workflows/build-ipa.yml  gera o artefato LunaIA.ipa no GitHub Actions
+  .env                       sua chave local (IGNORADO pelo Git)
+  .env.example               modelo de exemplo para o GitHub
+  .gitignore                 ignora node_modules, .env e artefatos de build
   package.json
   README.md
 ```
@@ -116,3 +125,24 @@ O endereço padrão `*.onrender.com` usa TLS moderno e não permite escolher TLS
 Se mesmo com TLS 1.0 o iPad continuar reclamando do certificado, o problema costuma ser a cadeia de certificados: em **SSL/TLS → Edge Certificates**, troque a Certificate Authority (CA) do certificado Universal para **Google Trust Services** (mais compatível com aparelhos antigos) e aguarde a reemissão. O Cloudflare não consegue aplicar TLS 1.0 ao subdomínio `onrender.com`; é necessário o domínio próprio com proxy ativo.
 
 > Segurança: TLS 1.0 é obsoleto. Ative-o apenas se precisar mesmo do iPad antigo e não use esse domínio para dados sensíveis. Se um dia o iPad deixar de ser usado, volte a Minimum TLS Version para **TLS 1.2** ou superior.
+
+## App nativo iOS (iPad 1)
+
+O projeto `app-ios/` é um app Objective-C puro feito com [Theos](https://theos.dev), sem Storyboards e sem dependências externas, voltado ao iPad 1 (ARMv7, iOS 5.1.1 ou iOS 7):
+
+- Interface escura e simples: área de conversa, campo de texto, botão **Enviar** e botão **Configurar Servidor** no topo.
+- A URL do servidor (ex.: `https://seu-app.onrender.com`) fica salva em `NSUserDefaults`; se você colar a URL com `/chat` no final, o app remove o sufixo automaticamente.
+- As mensagens são enviadas por `POST /chat` com `{"mensagem":"..."}` usando `NSURLConnection` e a resposta `resposta` é exibida no chat.
+- O app abre já com uma saudação e mostra avisos no próprio chat em caso de erro de rede, servidor não configurado ou resposta inválida.
+
+O workflow `.github/workflows/build-ipa.yml` instala Theos, o toolchain iOS e o SDK `iPhoneOS7.1.sdk` em um runner Linux, compila com `ARCHS := armv7`, gera o pacote e publica o arquivo **`LunaIA.ipa`** como artefato do GitHub Actions (aba **Actions → Build iOS IPA → Artifacts**).
+
+Para gerar localmente em Linux/macOS com Theos e o SDK 7.1 instalados:
+
+```bash
+cd app-ios
+make package FINALPACKAGE=1
+# o IPA fica em app-ios/packages/
+```
+
+O IPA gerado pelo Theos é assinado apenas com assinatura ad-hoc (`ldid`). Para instalar no iPad 1, use um iPad com jailbreak/AppSync ou assine o IPA com seu certificado antes de instalar.

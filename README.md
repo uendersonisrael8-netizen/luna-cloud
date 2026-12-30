@@ -154,11 +154,12 @@ O iPad 1 / iOS 7 não consegue negociar TLS 1.2/1.3 com o Render. Há duas ponte
 **1. Na rede local (PC ligado):** `ponte-ipad.js` usa somente módulos nativos do Node.js.
 
 ```bash
-node ponte-ipad.js https://SEU-SERVICO.onrender.com
-# ou: TARGET_URL=https://SEU-SERVICO.onrender.com node ponte-ipad.js
+node ponte-ipad.js
+# destino padrão: https://luna-cloud-1sta.onrender.com
+# para trocar: TARGET_URL=https://outro-app.onrender.com node ponte-ipad.js
 ```
 
-Ela escuta em `http://0.0.0.0:8080` e imprime o endereço local para colocar no botão **Configurar Servidor** do app (sem `/chat`, ex.: `http://192.168.18.12:8080`). O PC e o iPad precisam estar na mesma rede Wi-Fi e o Node.js precisa ser permitido no firewall do Windows (rede privada). Sem argumento, o destino padrão é `https://onrender.com`.
+Ela escuta em `http://0.0.0.0:8080` e imprime o endereço local para colocar no botão **Configurar Servidor** do app (sem `/chat`, ex.: `http://192.168.18.12:8080`). O PC e o iPad precisam estar na mesma rede Wi-Fi e o Node.js precisa ser permitido no firewall do Windows (rede privada). Sem argumento, o destino padrão é `https://luna-cloud-1sta.onrender.com`.
 
 **2. Na nuvem (sem PC ligado):** `cloudflare-worker.js` é um Cloudflare Worker pronto. No painel gratuito do Cloudflare:
 

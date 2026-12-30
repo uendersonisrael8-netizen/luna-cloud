@@ -7,7 +7,7 @@
  * repassa a requisição para o servidor HTTPS no Render usando Node.js.
  *
  * Uso:
- *   node ponte-ipad.js                              (destino padrão: https://onrender.com)
+ *   node ponte-ipad.js                              (destino padrão: https://luna-cloud-1sta.onrender.com)
  *   node ponte-ipad.js https://SEU-APP.onrender.com
  *   TARGET_URL=https://SEU-APP.onrender.com node ponte-ipad.js
  *   PORT=8080 node ponte-ipad.js
@@ -19,7 +19,7 @@ const os = require('os');
 
 const HOST = '0.0.0.0';
 const PORT = Number(process.env.PORT) || 8080;
-const RAW_TARGET = process.env.TARGET_URL || process.argv[2] || 'https://onrender.com';
+const RAW_TARGET = process.env.TARGET_URL || process.argv[2] || 'https://luna-cloud-1sta.onrender.com';
 const UPSTREAM_TIMEOUT_MS = 120000;
 
 const HOP_BY_HOP = new Set([

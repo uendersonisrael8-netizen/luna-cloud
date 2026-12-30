@@ -1,14 +1,14 @@
 /**
  * Cloudflare Worker: ponte HTTP -> HTTPS para o iPad 1 / iOS 7.
  *
- * Cole este arquivo no editor do Worker e ajuste TARGET_URL se o endereço
- * do seu serviço no Render for diferente de https://onrender.com.
+ * Cole este arquivo no editor do Worker. O destino padrão é o serviço
+ * https://luna-cloud-1sta.onrender.com (ajuste TARGET_URL se precisar trocar).
  *
  * O Worker responde na mesma conexão HTTP recebida (sem redirecionar para
  * HTTPS) e repassa a requisição para o Render via HTTPS.
  */
 
-const TARGET_URL = 'https://onrender.com';
+const TARGET_URL = 'https://luna-cloud-1sta.onrender.com';
 
 const HOP_BY_HOP = new Set([
   'connection',

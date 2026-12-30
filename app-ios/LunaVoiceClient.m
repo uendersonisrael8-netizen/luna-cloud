@@ -7,15 +7,17 @@
 #include <string.h>
 #include <unistd.h>
 
-// Buffers menores para reduzir latencia e pico de memoria no iPad 1.
+// Captura: buffers pequenos (50 ms). Reproducao: buffers maiores e mais
+// numerous (6 x 100 ms) para o hardware lento do iPad 1 nao cortar palavras no
+// meio; o excedente fica em _pendingOutput (RAM) e nunca e descartado.
 static const UInt32 kLunaVoiceInputBufferBytes = 1600;   // 50 ms PCM 16 kHz mono int16
-static const UInt32 kLunaVoiceOutputBufferBytes = 2400;  // 50 ms PCM 24 kHz mono int16
-static const NSUInteger kLunaVoiceOutputBufferCount = 4;
+static const UInt32 kLunaVoiceOutputBufferBytes = 4800;  // 100 ms PCM 24 kHz mono int16
+static const NSUInteger kLunaVoiceOutputBufferCount = 6;
 static const NSUInteger kLunaVoiceMaxReconnects = 2;
-static const NSUInteger kLunaVoiceMaxPendingBytes = 48000; // ~1 s de audio pendente
-// Jitter buffer (pre-buffer): acumula ~200 ms (4 chunks) antes de ligar o
-// AudioQueue, para o hardware lento do iPad 1 nao engolir o inicio da 1a frase.
-static const NSUInteger kLunaVoicePrebufferBytes = kLunaVoiceOutputBufferBytes * 4;
+static const NSUInteger kLunaVoiceMaxPendingBytes = 192000; // ~4 s de audio pendente (nao descarta)
+// Jitter buffer (pre-buffer): acumula ~200 ms antes de ligar o AudioQueue, para
+// o iPad 1 nao engolir o inicio da 1a frase enquanto o alto-falante inicializa.
+static const NSUInteger kLunaVoicePrebufferBytes = kLunaVoiceOutputBufferBytes * 2;
 static const NSTimeInterval kLunaVoiceConnectTimeout = 15.0;
 
 // Formato PCM unico usado pela captura (16 kHz) e pela reproducao (24 kHz):

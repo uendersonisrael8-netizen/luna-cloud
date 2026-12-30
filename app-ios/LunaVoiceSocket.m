@@ -238,7 +238,7 @@ static NSString *LunaSocketBase64Encode(NSData *data) {
         hostHeader = [NSString stringWithFormat:@"%@:%lu", self.host, (unsigned long)self.port];
     }
     NSString *request = [NSString stringWithFormat:
-        @"GET %@ HTTP/1.1\r\nHost: %@\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %@\r\nSec-WebSocket-Version: 13\r\nUser-Agent: LunaIA/2.6\r\n\r\n",
+        @"GET %@ HTTP/1.1\r\nHost: %@\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %@\r\nSec-WebSocket-Version: 13\r\nUser-Agent: LunaIA/2.7\r\n\r\n",
         self.pathWithQuery, hostHeader, key];
     NSData *requestData = [request dataUsingEncoding:NSUTF8StringEncoding];
     if (requestData != nil) {

@@ -1512,6 +1512,89 @@ app.get('/favicon.ico', function semFavicon(req, res) {
   res.status(204).end();
 });
 
+// ===========================================================================
+// Criacao/edicao de imagens (Google Imagen) para o iPad 1.
+// POST /api/image { prompt, imagem? } -> { imagem(base64 JPEG ~<=640px), mimeType }
+// ===========================================================================
+// Modelos com suporte nativo a imagem via generateContent (AI Studio).
+const IMAGEN_MODELO = process.env.IMAGEN_MODELO || 'gemini-3.1-flash-image';
+const IMAGEN_LARGURA_MAX = 640;
+
+function extrairImagemDeResposta(resposta) {
+  const candidatos = (resposta && resposta.candidates && resposta.candidates.length > 0)
+    ? [resposta.candidates[0]] : [];
+  for (let c = 0; c < candidatos.length; c++) {
+    const partes = (candidatos[c].content && candidatos[c].content.parts) || [];
+    for (let i = 0; i < partes.length; i++) {
+      const inline = partes[i].inlineData || partes[i].inline_data;
+      if (inline && typeof inline.data === 'string' && inline.data.length > 0) {
+        const mime = (typeof inline.mimeType === 'string' && inline.mimeType) ? inline.mimeType : 'image/png';
+        return { buffer: Buffer.from(inline.data, 'base64'), mimeType: mime };
+      }
+    }
+  }
+  throw criarErroPublico(502, 'A API de imagens nao devolveu nenhuma imagem.');
+}
+
+async function comprimirImagemSaida(buffer) {
+  // Reduz e comprime no servidor para o iPad 1 baixar/exibir rapido sem estourar RAM.
+  const saida = await sharp(buffer)
+    .resize(IMAGEN_LARGURA_MAX, IMAGEN_LARGURA_MAX, { fit: 'inside', withoutEnlargement: true })
+    .jpeg({ quality: 72 })
+    .toBuffer();
+  return saida;
+}
+
+app.post('/api/image', async function criarOuEditarImagem(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const corpo = (req.body && typeof req.body === 'object' && !Array.isArray(req.body)) ? req.body : {};
+    const prompt = typeof corpo.prompt === 'string' ? corpo.prompt.trim() : '';
+    const promptAlternativo = typeof corpo.mensagem === 'string' ? corpo.mensagem.trim() : '';
+    const texto = prompt.length > 0 ? prompt : promptAlternativo;
+    if (texto.length === 0) {
+      throw criarErroPublico(400, 'Envie o campo "prompt" com a descricao da imagem.');
+    }
+    const imagemBruta = corpo.imagem;
+    let referencia = null;
+    if (imagemBruta !== undefined && imagemBruta !== null && imagemBruta !== '') {
+      referencia = await normalizarImagem(imagemBruta);
+    }
+
+    // Geracao (so texto) ou edicao (imagem de referencia + texto) via
+    // generateContent com um modelo de imagem (AI Studio).
+    let conteudo;
+    if (referencia) {
+      conteudo = [{ role: 'user', parts: [
+        { inlineData: { data: referencia.base64, mimeType: referencia.mimeType } },
+        { text: texto }
+      ] }];
+    } else {
+      conteudo = texto;
+    }
+    const resposta = await ai.models.generateContent({
+      model: IMAGEN_MODELO,
+      contents: conteudo,
+      config: { responseModalities: ['TEXT', 'IMAGE'] }
+    });
+    const imagem = extrairImagemDeResposta(resposta);
+    const comprimida = await comprimirImagemSaida(imagem.buffer);
+    res.json({ ok: true, imagem: comprimida.toString('base64'), mimeType: 'image/jpeg', larguraMax: IMAGEN_LARGURA_MAX });
+  } catch (erro) {
+    if (erro && typeof erro.status === 'number' && typeof erro.publico === 'string') {
+      res.status(erro.status).json({ erro: erro.publico });
+      return;
+    }
+    const status = Number(erro && erro.status) || 0;
+    if (status === 429) {
+      res.status(429).json({ erro: 'O limite de uso das imagens desta chave foi atingido no Google. Verifique o plano/billing no Google AI Studio e tente novamente.' });
+      return;
+    }
+    registrarErro(erro);
+    res.status(500).json({ erro: 'Nao foi possível gerar/editar a imagem agora. Tente novamente.' });
+  }
+});
+
 app.post('/chat', async function conversar(req, res) {
   res.setHeader('Cache-Control', 'no-store');
 

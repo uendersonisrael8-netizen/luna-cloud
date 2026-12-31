@@ -32,20 +32,6 @@ static CGFloat const kLunaLunaTextOffsetY = 4.0f;
 static CGFloat const kLunaNoticeGutter = 6.0f;
 static CGFloat const kLunaTypingRowHeight = 44.0f;
 
-static NSUInteger const kLunaMaxImageDimension = 512;
-static CGFloat const kLunaImageJPEGQuality = 0.6f;
-static CGFloat const kLunaThumbnailMaxDimension = 150.0f;
-static CGFloat const kLunaAttachButtonSize = 32.0f;
-static CGFloat const kLunaPreviewBarHeight = 56.0f;
-// Maximo de imagens carregadas na RAM do chat ao mesmo tempo (iPad 1, 256 MB).
-static NSUInteger const kLunaMaxImagesInMemory = 3;
-// Modos de imagem acionados pelo botao "+".
-typedef NS_ENUM(NSInteger, LunaImageMode) {
-    LunaImageModeNone = 0,
-    LunaImageModeCreate = 1,
-    LunaImageModeEdit = 2
-};
-static CGFloat const kLunaPreviewThumbSize = 44.0f;
 static CGFloat const kLunaImageTextGap = 6.0f;
 
 static NSTimeInterval const kLunaPingTimeoutSeconds = 8.0;
@@ -220,74 +206,6 @@ static CGFloat LunaMessageRowHeight(LunaMessageRole role, NSString *text, UIImag
         return contentHeight + (2.0f * kLunaRowGutter);
     }
     return size.height + (2.0f * kLunaNoticeGutter);
-}
-
-static UIImage *LunaResizedImage(UIImage *image, CGFloat maxDimension) {
-    if (image == nil) {
-        return nil;
-    }
-    CGSize size = image.size;
-    if (size.width <= 0.0f || size.height <= 0.0f) {
-        return nil;
-    }
-    CGFloat maxSide = MAX(size.width, size.height);
-    CGFloat scale = 1.0f;
-    if (maxSide > maxDimension) {
-        scale = maxDimension / maxSide;
-    }
-    CGFloat targetWidth = MAX(1.0f, floorf(size.width * scale));
-    CGFloat targetHeight = MAX(1.0f, floorf(size.height * scale));
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(targetWidth, targetHeight), YES, 1.0f);
-    [[UIColor whiteColor] setFill];
-    UIRectFill(CGRectMake(0.0f, 0.0f, targetWidth, targetHeight));
-    [image drawInRect:CGRectMake(0.0f, 0.0f, targetWidth, targetHeight)];
-    UIImage *resized = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return resized;
-}
-
-static NSString *LunaBase64String(NSData *data) {
-    if (data == nil || [data length] == 0) {
-        return nil;
-    }
-    if ([data respondsToSelector:@selector(base64EncodedStringWithOptions:)]) {
-        return [data base64EncodedStringWithOptions:0];
-    }
-    // iPad 1 roda no maximo iOS 5.1.1: codificador Base64 proprio, sem APIs do iOS 7.
-    static const char table[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    NSUInteger length = [data length];
-    NSUInteger outputLength = ((length + 2) / 3) * 4;
-    char *output = (char *)malloc(outputLength);
-    if (output == NULL) {
-        return nil;
-    }
-    const unsigned char *bytes = (const unsigned char *)[data bytes];
-    NSUInteger i = 0;
-    NSUInteger o = 0;
-    while (i + 2 < length) {
-        unsigned int n = ((unsigned int)bytes[i] << 16) | ((unsigned int)bytes[i + 1] << 8) | (unsigned int)bytes[i + 2];
-        output[o++] = table[(n >> 18) & 63];
-        output[o++] = table[(n >> 12) & 63];
-        output[o++] = table[(n >> 6) & 63];
-        output[o++] = table[n & 63];
-        i += 3;
-    }
-    if (i < length) {
-        BOOL hasSecond = (i + 1 < length);
-        unsigned int n = (unsigned int)bytes[i] << 16;
-        if (hasSecond) {
-            n |= (unsigned int)bytes[i + 1] << 8;
-        }
-        output[o++] = table[(n >> 18) & 63];
-        output[o++] = table[(n >> 12) & 63];
-        output[o++] = hasSecond ? table[(n >> 6) & 63] : (char)'=';
-        output[o++] = (char)'=';
-    }
-    NSString *encoded = [[NSString alloc] initWithBytes:output
-                                                 length:outputLength
-                                               encoding:NSASCIIStringEncoding];
-    free(output);
-    return encoded;
 }
 
 static UIImage *LunaMicrophoneIconImage(CGFloat size) {
@@ -644,7 +562,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 #pragma mark - Controlador
 
-@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, UIImagePickerControllerDelegate, UINavigationControllerDelegate, UIPopoverControllerDelegate, UIActionSheetDelegate, LunaVoiceClientDelegate>
+@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, LunaVoiceClientDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIButton *composeButton;
@@ -659,19 +577,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @property (nonatomic, strong) UIView *composerSeparator;
 @property (nonatomic, strong) UIView *inputPillView;
 @property (nonatomic, strong) UITextField *inputField;
-@property (nonatomic, strong) UIButton *attachButton;
 @property (nonatomic, strong) UIButton *sendButton;
-
-@property (nonatomic, strong) UIView *attachmentBarView;
-@property (nonatomic, strong) UIImageView *attachmentThumbView;
-@property (nonatomic, strong) UILabel *attachmentLabel;
-@property (nonatomic, strong) UIButton *removeAttachmentButton;
-@property (nonatomic, strong) NSData *pendingImageData;
-@property (nonatomic, strong) UIImage *pendingImageThumbnail;
-@property (nonatomic, strong) UIPopoverController *imagePopover;
-@property (nonatomic, assign) NSInteger lunaImageMode;
-@property (nonatomic, assign) BOOL imageResponsePending;
-@property (nonatomic, strong) UIImage *pendingSaveThumbnail;
 
 @property (nonatomic, strong) NSMutableArray *messages;
 @property (nonatomic, strong) NSURLConnection *connection;
@@ -832,16 +738,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     [self.inputField addTarget:self action:@selector(inputTextChanged) forControlEvents:UIControlEventEditingChanged];
     [self.inputPillView addSubview:self.inputField];
 
-    self.attachButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.attachButton.backgroundColor = [UIColor clearColor];
-    self.attachButton.titleLabel.font = [UIFont systemFontOfSize:22.0f];
-    [self.attachButton setTitle:@"+" forState:UIControlStateNormal];
-    [self.attachButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
-    [self.attachButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
-    self.attachButton.accessibilityLabel = @"Criar ou editar imagem";
-    [self.attachButton addTarget:self action:@selector(plusButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.inputPillView addSubview:self.attachButton];
-
     self.sendButton = [UIButton buttonWithType:UIButtonTypeCustom];
     self.sendButton.backgroundColor = [UIColor whiteColor];
     self.sendButton.layer.cornerRadius = kLunaSendSize / 2.0f;
@@ -894,37 +790,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     [self.voiceEndButton addTarget:self action:@selector(endVoiceButtonTapped) forControlEvents:UIControlEventTouchUpInside];
     [self.voicePanelView addSubview:self.voiceEndButton];
 
-    // Barra de previa da imagem anexada (acima do composer)
-    self.attachmentBarView = [[UIView alloc] initWithFrame:CGRectZero];
-    self.attachmentBarView.backgroundColor = LunaBackgroundColor();
-    self.attachmentBarView.hidden = YES;
-    [self.view addSubview:self.attachmentBarView];
-
-    self.attachmentThumbView = [[UIImageView alloc] initWithFrame:CGRectZero];
-    self.attachmentThumbView.backgroundColor = LunaSurfaceColor();
-    self.attachmentThumbView.contentMode = UIViewContentModeScaleAspectFill;
-    self.attachmentThumbView.clipsToBounds = YES;
-    self.attachmentThumbView.layer.cornerRadius = 8.0f;
-    [self.attachmentBarView addSubview:self.attachmentThumbView];
-
-    self.attachmentLabel = [[UILabel alloc] initWithFrame:CGRectZero];
-    self.attachmentLabel.backgroundColor = [UIColor clearColor];
-    self.attachmentLabel.text = @"Imagem anexada";
-    self.attachmentLabel.textColor = LunaMutedTextColor();
-    self.attachmentLabel.font = [UIFont systemFontOfSize:14.0f];
-    [self.attachmentBarView addSubview:self.attachmentLabel];
-
-    self.removeAttachmentButton = [UIButton buttonWithType:UIButtonTypeCustom];
-    self.removeAttachmentButton.backgroundColor = LunaSurfaceColor();
-    self.removeAttachmentButton.layer.cornerRadius = 14.0f;
-    self.removeAttachmentButton.titleLabel.font = [UIFont boldSystemFontOfSize:16.0f];
-    [self.removeAttachmentButton setTitle:@"×" forState:UIControlStateNormal];
-    [self.removeAttachmentButton setTitleColor:LunaTextColor() forState:UIControlStateNormal];
-    [self.removeAttachmentButton setTitleColor:LunaMutedTextColor() forState:UIControlStateHighlighted];
-    self.removeAttachmentButton.accessibilityLabel = @"Remover imagem";
-    [self.removeAttachmentButton addTarget:self action:@selector(removeAttachmentButtonTapped) forControlEvents:UIControlEventTouchUpInside];
-    [self.attachmentBarView addSubview:self.removeAttachmentButton];
-
     [self updateSendButtonState];
     [self layoutInterface];
     self.lastLayoutWidth = self.view.bounds.size.width;
@@ -949,8 +814,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     NSURLConnection *activeConnection = self.connection;
     self.connection = nil;
     [activeConnection cancel];
-    self.imagePopover.delegate = nil;
-    self.imagePopover = nil;
     [self.reconnectTimer invalidate];
     self.reconnectTimer = nil;
     [self.healthTimer invalidate];
@@ -991,11 +854,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     // iOS 7 avisou RAM baixa: libera caches/imagens/buffers nao essenciais para
     // evitar o Jetsam no iPad 1 (256 MB).
     @autoreleasepool {
-        self.imagePopover = nil;
-        if (self.pendingImageData != nil) {
-            self.pendingImageData = nil;
-        }
-        self.pendingImageThumbnail = nil;
         // Mantem no maximo as ultimas mensagens na tela.
         while ([self.messages count] > kLunaMaxMessages) {
             [self.messages removeObjectAtIndex:0];
@@ -1027,45 +885,12 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     self.connectionLabel.frame = CGRectMake(60.0f, 26.0f, titleWidth, 17.0f);
 
     CGFloat composerBottom = height - self.keyboardOverlap;
-    BOOL modoImagemAtivo = (self.lunaImageMode != LunaImageModeNone);
-    CGFloat previewHeight = (self.pendingImageData != nil || modoImagemAtivo) ? kLunaPreviewBarHeight : 0.0f;
     CGFloat voicePanelHeight = self.voiceActive ? kLunaVoicePanelHeight : 0.0f;
     CGFloat composerY = composerBottom - kLunaComposerHeight;
     self.composerView.frame = CGRectMake(0.0f, composerY, width, kLunaComposerHeight);
     self.composerSeparator.frame = CGRectMake(0.0f, 0.0f, width, 1.0f);
 
-    CGFloat previewY = composerY - previewHeight;
-    self.attachmentBarView.frame = CGRectMake(0.0f, previewY, width, previewHeight);
-    self.attachmentBarView.hidden = (previewHeight <= 0.0f);
-    if (previewHeight > 0.0f) {
-        CGFloat thumbY = floorf((kLunaPreviewBarHeight - kLunaPreviewThumbSize) / 2.0f);
-        self.attachmentThumbView.frame = CGRectMake(kLunaSideMargin,
-                                                    thumbY,
-                                                    kLunaPreviewThumbSize,
-                                                    kLunaPreviewThumbSize);
-        CGFloat labelX = kLunaSideMargin + kLunaPreviewThumbSize + 10.0f;
-        CGFloat labelWidth = width - labelX - kLunaSideMargin - 36.0f;
-        if (labelWidth < 40.0f) {
-            labelWidth = 40.0f;
-        }
-        self.attachmentLabel.frame = CGRectMake(labelX, 0.0f, labelWidth, kLunaPreviewBarHeight);
-        // Etiqueta do modo: usuario sabe que a proxima mensagem gera/edita imagem.
-        if (self.pendingImageThumbnail != nil) {
-            self.attachmentThumbView.image = self.pendingImageThumbnail;
-            self.attachmentLabel.text = (self.lunaImageMode == LunaImageModeEdit) ? @"Modo: Editar Foto  [X]" : @"Imagem anexada  [X]";
-        } else if (self.lunaImageMode == LunaImageModeCreate) {
-            self.attachmentThumbView.image = nil;
-            self.attachmentLabel.text = @"Modo: Criar Imagem  [X]";
-        } else if (self.lunaImageMode == LunaImageModeNone) {
-            self.attachmentLabel.text = @"Anexar imagem";
-        }
-        self.removeAttachmentButton.frame = CGRectMake(width - kLunaSideMargin - 28.0f,
-                                                       floorf((kLunaPreviewBarHeight - 28.0f) / 2.0f),
-                                                       28.0f,
-                                                       28.0f);
-    }
-
-    CGFloat voicePanelY = previewY - voicePanelHeight;
+    CGFloat voicePanelY = composerY - voicePanelHeight;
     self.voicePanelView.frame = CGRectMake(0.0f, voicePanelY, width, voicePanelHeight);
     self.voicePanelView.hidden = (voicePanelHeight <= 0.0f);
     if (voicePanelHeight > 0.0f) {
@@ -1108,17 +933,13 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                              kLunaMicButtonSize,
                                              kLunaMicButtonSize);
 
-    self.attachButton.frame = CGRectMake(4.0f,
-                                         (kLunaPillHeight - kLunaAttachButtonSize) / 2.0f,
-                                         kLunaAttachButtonSize,
-                                         kLunaAttachButtonSize);
-
     CGFloat sendX = pillWidth - 4.0f - kLunaSendSize;
     self.sendButton.frame = CGRectMake(sendX,
                                        (kLunaPillHeight - kLunaSendSize) / 2.0f,
                                        kLunaSendSize,
                                        kLunaSendSize);
-    CGFloat fieldX = 4.0f + kLunaAttachButtonSize + 2.0f;
+    // Campo ocupa todo o espaco util da pill (sem botao "+"): sem sobra vazia.
+    CGFloat fieldX = 4.0f;
     CGFloat fieldWidth = sendX - 2.0f - fieldX;
     if (fieldWidth < 0.0f) {
         fieldWidth = 0.0f;
@@ -1126,7 +947,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     self.inputField.frame = CGRectMake(fieldX, 0.0f, fieldWidth, kLunaPillHeight);
 
     CGFloat tableTop = kLunaHeaderHeight;
-    CGFloat tableBottom = (voicePanelHeight > 0.0f) ? voicePanelY : ((previewHeight > 0.0f) ? previewY : composerY);
+    CGFloat tableBottom = (voicePanelHeight > 0.0f) ? voicePanelY : composerY;
     CGFloat tableHeight = tableBottom - tableTop;
     if (tableHeight < 0.0f) {
         tableHeight = 0.0f;
@@ -1676,7 +1497,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                                        timeoutInterval:kLunaPingTimeoutSeconds];
     [request setHTTPMethod:@"GET"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/2.10" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/2.11" forHTTPHeaderField:@"User-Agent"];
     __weak LunaChatViewController *weakSelf = self;
     [NSURLConnection sendAsynchronousRequest:request
                                        queue:[NSOperationQueue mainQueue]
@@ -1874,194 +1695,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 #pragma mark - Imagem e anexos
 
-- (void)updateAttachmentBar {
-    [self layoutInterface];
-    [self scrollToBottomAnimated:NO];
-}
-
-// Botao "+": menu nativo (UIActionSheet) compativel com iOS 7.
-- (void)plusButtonTapped {
-    if (self.sending) {
-        return;
-    }
-    [self.view endEditing:YES];
-    UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:@"O que voce deseja?"
-                                                       delegate:self
-                                              cancelButtonTitle:@"Cancelar"
-                                         destructiveButtonTitle:nil
-                                              otherButtonTitles:@"Criar Imagem", @"Editar Foto (Galeria)", nil];
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
-        CGRect sourceRect = [self.attachButton convertRect:self.attachButton.bounds toView:self.view];
-        [sheet showFromRect:sourceRect inView:self.view animated:YES];
-    } else {
-        [sheet showInView:self.view];
-    }
-}
-
-- (void)actionSheet:(UIActionSheet *)actionSheet clickedButtonAtIndex:(NSInteger)buttonIndex {
-    if (buttonIndex == actionSheet.cancelButtonIndex) {
-        return;
-    }
-    NSString *title = [actionSheet buttonTitleAtIndex:buttonIndex];
-    if ([title isEqualToString:@"Criar Imagem"]) {
-        self.lunaImageMode = LunaImageModeCreate;
-        self.pendingImageData = nil;
-        self.pendingImageThumbnail = nil;
-        self.attachmentThumbView.image = nil;
-    } else if ([title isEqualToString:@"Editar Foto (Galeria)"]) {
-        self.lunaImageMode = LunaImageModeEdit;
-        [self openPhotoPicker];
-        return;
-    } else if ([title isEqualToString:@"Salvar na Galeria"]) {
-        if (self.pendingSaveThumbnail != nil) {
-            UIImageWriteToSavedPhotosAlbum(self.pendingSaveThumbnail, self, nil, nil);
-            [self addMessageWithRole:LunaMessageRoleNotice text:@"Imagem salva na Galeria."];
-        }
-        self.pendingSaveThumbnail = nil;
-        return;
-    }
-    [self updateAttachmentBar];
-    [self updateSendButtonState];
-}
-
-// Tocar numa imagem do chat oferece salva-la na Galeria.
-- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
-    [tableView deselectRowAtIndexPath:indexPath animated:NO];
-    if (indexPath.row >= (NSInteger)[self.messages count]) {
-        return;
-    }
-    LunaMessage *message = [self.messages objectAtIndex:indexPath.row];
-    if (message.thumbnail != nil) {
-        self.pendingSaveThumbnail = message.thumbnail;
-        UIActionSheet *sheet = [[UIActionSheet alloc] initWithTitle:@"Imagem"
-                                                           delegate:self
-                                                  cancelButtonTitle:@"Cancelar"
-                                             destructiveButtonTitle:nil
-                                                  otherButtonTitles:@"Salvar na Galeria", nil];
-        if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
-            CGRect cellRect = [tableView rectForRowAtIndexPath:indexPath];
-            [sheet showFromRect:cellRect inView:self.view animated:YES];
-        } else {
-            [sheet showInView:self.view];
-        }
-    }
-}
-
-- (void)openPhotoPicker {
-    if (![UIImagePickerController isSourceTypeAvailable:UIImagePickerControllerSourceTypePhotoLibrary]) {
-        UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Galeria indisponível"
-                                                        message:@"Não foi possível acessar a galeria de fotos neste aparelho."
-                                                       delegate:nil
-                                              cancelButtonTitle:@"OK"
-                                              otherButtonTitles:nil];
-        [alert show];
-        return;
-    }
-
-    if (self.imagePopover != nil) {
-        self.imagePopover.delegate = nil;
-        [self.imagePopover dismissPopoverAnimated:NO];
-        self.imagePopover = nil;
-    }
-
-    UIImagePickerController *picker = [[UIImagePickerController alloc] init];
-    picker.sourceType = UIImagePickerControllerSourceTypePhotoLibrary;
-    picker.delegate = self;
-    picker.allowsEditing = NO;
-
-    if (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPad) {
-        UIPopoverController *popover = [[UIPopoverController alloc] initWithContentViewController:picker];
-        popover.delegate = self;
-        self.imagePopover = popover;
-        CGRect sourceRect = [self.attachButton convertRect:self.attachButton.bounds toView:self.view];
-        [popover presentPopoverFromRect:sourceRect
-                                 inView:self.view
-               permittedArrowDirections:UIPopoverArrowDirectionAny
-                               animated:YES];
-    } else {
-        [self presentViewController:picker animated:YES completion:nil];
-    }
-}
-
-- (void)removeAttachmentButtonTapped {
-    if (self.sending) {
-        return;
-    }
-    self.pendingImageData = nil;
-    self.pendingImageThumbnail = nil;
-    self.attachmentThumbView.image = nil;
-    self.lunaImageMode = LunaImageModeNone;
-    [self updateAttachmentBar];
-    [self updateSendButtonState];
-}
-
-- (void)imagePickerControllerDidCancel:(UIImagePickerController *)picker {
-    if (self.imagePopover != nil) {
-        UIPopoverController *popover = self.imagePopover;
-        self.imagePopover = nil;
-        popover.delegate = nil;
-        [popover dismissPopoverAnimated:YES];
-    } else {
-        [picker dismissViewControllerAnimated:YES completion:nil];
-    }
-}
-
-- (void)popoverControllerDidDismissPopover:(UIPopoverController *)popoverController {
-    if (popoverController == self.imagePopover) {
-        self.imagePopover = nil;
-    }
-}
-
-- (void)imagePickerController:(UIImagePickerController *)picker didFinishPickingMediaWithInfo:(NSDictionary *)info {
-    UIImage *original = [info objectForKey:UIImagePickerControllerOriginalImage];
-    if (self.imagePopover != nil) {
-        UIPopoverController *popover = self.imagePopover;
-        self.imagePopover = nil;
-        popover.delegate = nil;
-        [popover dismissPopoverAnimated:YES];
-    } else {
-        [picker dismissViewControllerAnimated:YES completion:nil];
-    }
-    if (original == nil) {
-        return;
-    }
-
-    __weak LunaChatViewController *weakSelf = self;
-    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        @autoreleasepool {
-            UIImage *reduzida = LunaResizedImage(original, (CGFloat)kLunaMaxImageDimension);
-            NSData *jpegData = nil;
-            UIImage *thumbnail = nil;
-            if (reduzida != nil) {
-                jpegData = UIImageJPEGRepresentation(reduzida, kLunaImageJPEGQuality);
-                thumbnail = LunaResizedImage(reduzida, kLunaThumbnailMaxDimension);
-            }
-            reduzida = nil;
-
-            dispatch_async(dispatch_get_main_queue(), ^{
-                LunaChatViewController *strongSelf = weakSelf;
-                if (strongSelf == nil) {
-                    return;
-                }
-                if (jpegData == nil || [jpegData length] == 0 || thumbnail == nil) {
-                    UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Imagem inválida"
-                                                                    message:@"Não foi possível preparar a imagem. Escolha outra foto."
-                                                                   delegate:nil
-                                                          cancelButtonTitle:@"OK"
-                                                          otherButtonTitles:nil];
-                    [alert show];
-                    return;
-                }
-                strongSelf.pendingImageData = jpegData;
-                strongSelf.pendingImageThumbnail = thumbnail;
-                strongSelf.attachmentThumbView.image = thumbnail;
-                [strongSelf updateAttachmentBar];
-                [strongSelf updateSendButtonState];
-            });
-        }
-    });
-}
-
 - (NSString *)typingStatusForMessage:(NSString *)message hasImage:(BOOL)hasImage {
     if (hasImage) {
         return @"Analisando imagem...";
@@ -2151,13 +1784,10 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 - (void)updateSendButtonState {
     NSString *text = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    BOOL hasImage = (self.pendingImageData != nil);
     BOOL connected = (self.connectionState == LunaConnectionStateConnected);
-    BOOL canSend = (([text length] > 0) || hasImage) && !self.sending && connected;
+    BOOL canSend = ([text length] > 0) && !self.sending && connected;
     self.sendButton.enabled = canSend;
     self.sendButton.alpha = canSend ? 1.0f : 0.35f;
-    self.attachButton.enabled = !self.sending;
-    self.attachButton.alpha = self.sending ? 0.35f : 1.0f;
 }
 
 - (void)inputTextChanged {
@@ -2177,20 +1807,11 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     if (self.voiceActive) {
         [self endVoiceConversationWithMessage:nil];
     }
-    if (self.imagePopover != nil) {
-        UIPopoverController *popover = self.imagePopover;
-        self.imagePopover = nil;
-        popover.delegate = nil;
-        [popover dismissPopoverAnimated:NO];
-    }
     [self cancelCurrentRequest];
     self.sending = NO;
     self.typingStatusText = nil;
     [UIApplication sharedApplication].networkActivityIndicatorVisible = NO;
     self.inputField.text = @"";
-    self.pendingImageData = nil;
-    self.pendingImageThumbnail = nil;
-    self.attachmentThumbView.image = nil;
     [self.messages removeAllObjects];
     [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
                                                      text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
@@ -2225,8 +1846,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         return;
     }
     NSString *message = [self.inputField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    BOOL hasImage = (self.pendingImageData != nil);
-    if ([message length] == 0 && !hasImage) {
+    if ([message length] == 0) {
         return;
     }
     if ([message length] > kLunaMaxMessageLength) {
@@ -2256,47 +1876,23 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         return;
     }
 
-    BOOL modoImagem = (self.lunaImageMode != LunaImageModeNone);
-    if (modoImagem && [message length] == 0) {
-        UIAlertView *alert = [[UIAlertView alloc] initWithTitle:@"Descreva a imagem"
-                                                        message:@"Escreva o que a Luna deve criar ou editar na imagem."
-                                                       delegate:nil
-                                              cancelButtonTitle:@"OK"
-                                              otherButtonTitles:nil];
-        [alert show];
-        return;
-    }
-    NSString *caminho = modoImagem ? @"/api/image" : @"/chat";
-    NSURL *url = [NSURL URLWithString:[baseURL stringByAppendingString:caminho]];
+    NSURL *url = [NSURL URLWithString:[baseURL stringByAppendingString:@"/chat"]];
     if (url == nil) {
         [self addMessageWithRole:LunaMessageRoleNotice text:@"A URL configurada é inválida. Toque na engrenagem para configurar o servidor."];
         return;
     }
 
     NSMutableDictionary *payload = [NSMutableDictionary dictionary];
-    if (modoImagem) {
-        [payload setObject:message forKey:@"prompt"];
-    } else {
-        [payload setObject:message forKey:@"mensagem"];
-    }
-    NSData *imagemParaEnviar = self.pendingImageData;
-    if (hasImage && imagemParaEnviar != nil) {
-        NSString *base64 = LunaBase64String(imagemParaEnviar);
-        if ([base64 length] > 0) {
-            [payload setObject:base64 forKey:@"imagem"];
-        }
-    }
-    self.imageResponsePending = modoImagem;
+    [payload setObject:message forKey:@"mensagem"];
     NSError *jsonError = nil;
     NSData *body = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&jsonError];
-    imagemParaEnviar = nil;
     payload = nil;
     if (body == nil) {
         [self addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível preparar a mensagem."];
         return;
     }
 
-    NSString *statusText = [self typingStatusForMessage:message hasImage:hasImage];
+    NSString *statusText = [self typingStatusForMessage:message hasImage:NO];
     self.typingStatusText = statusText;
 
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
@@ -2305,19 +1901,14 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     [request setHTTPMethod:@"POST"];
     [request setValue:@"application/json; charset=utf-8" forHTTPHeaderField:@"Content-Type"];
     [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
-    [request setValue:@"LunaIA/2.10" forHTTPHeaderField:@"User-Agent"];
+    [request setValue:@"LunaIA/2.11" forHTTPHeaderField:@"User-Agent"];
     [request setHTTPBody:body];
     body = nil;
 
-    UIImage *thumbnail = hasImage ? self.pendingImageThumbnail : nil;
     self.inputField.text = @"";
-    self.pendingImageData = nil;
-    self.pendingImageThumbnail = nil;
-    self.attachmentThumbView.image = nil;
-    self.lunaImageMode = LunaImageModeNone;
     [self layoutInterface];
 
-    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleUser text:message thumbnail:thumbnail]];
+    [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleUser text:message]];
     [self trimMessagesIfNeeded];
     [self beginSending];
 
@@ -2403,97 +1994,16 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
 }
 
-// Resposta de /api/image: { imagem(base64 JPEG), mimeType?, erro? }.
-- (void)handleImageResponseData:(NSData *)data statusCode:(NSInteger)statusCode {
-    NSDictionary *json = nil;
-    if ([data length] > 0) {
-        NSError *parseError = nil;
-        id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseError];
-        if ([parsed isKindOfClass:[NSDictionary class]]) {
-            json = (NSDictionary *)parsed;
-        }
-    }
-    NSString *erro = nil;
-    if ([[json objectForKey:@"erro"] isKindOfClass:[NSString class]]) {
-        erro = [json objectForKey:@"erro"];
-    }
-    NSString *base64 = nil;
-    if ([[json objectForKey:@"imagem"] isKindOfClass:[NSString class]]) {
-        base64 = [json objectForKey:@"imagem"];
-    }
-    if (statusCode >= 200 && statusCode < 300 && [base64 length] > 0) {
-        [self confirmActiveServerReachable];
-        __weak LunaChatViewController *weakSelf = self;
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            @autoreleasepool {
-                NSData *imgData = [[NSData alloc] initWithBase64EncodedString:base64 options:0];
-                UIImage *original = (imgData != nil) ? [UIImage imageWithData:imgData] : nil;
-                UIImage *thumb = (original != nil) ? LunaResizedImage(original, 240.0f) : nil;
-                imgData = nil;
-                original = nil;
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    LunaChatViewController *strongSelf = weakSelf;
-                    if (strongSelf == nil) {
-                        return;
-                    }
-                    if (thumb == nil) {
-                        [strongSelf addMessageWithRole:LunaMessageRoleNotice text:@"A imagem foi gerada mas nao foi possível exibi-la."];
-                        return;
-                    }
-                    LunaMessage *msg = [LunaMessage messageWithRole:LunaMessageRoleLuna text:@"Imagem pronta. Toque nela para salvar na Galeria." thumbnail:thumb];
-                    [strongSelf.messages addObject:msg];
-                    [strongSelf enforceImageMemoryLimit];
-                    [strongSelf trimMessagesIfNeeded];
-                    [strongSelf.tableView reloadData];
-                    [strongSelf scrollToBottomAnimated:YES];
-                });
-            }
-        });
-        return;
-    }
-    if ([erro length] > 0) {
-        [self addMessageWithRole:LunaMessageRoleNotice text:erro];
-    } else if (statusCode >= 400) {
-        [self addMessageWithRole:LunaMessageRoleNotice text:[NSString stringWithFormat:@"O servidor de imagens respondeu com erro (HTTP %ld).", (long)statusCode]];
-    } else {
-        [self addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível gerar/editar a imagem agora. Tente novamente."];
-    }
-}
-
-// Mantem no maximo kLunaMaxImagesInMemory miniaturas na RAM; descarta as antigas.
-- (void)enforceImageMemoryLimit {
-    NSMutableArray *indices = [NSMutableArray array];
-    for (NSUInteger i = 0; i < [self.messages count]; i++) {
-        LunaMessage *m = [self.messages objectAtIndex:i];
-        if (m.thumbnail != nil) {
-            [indices addObject:@(i)];
-        }
-    }
-    if ([indices count] > kLunaMaxImagesInMemory) {
-        NSUInteger remover = [indices count] - kLunaMaxImagesInMemory;
-        for (NSUInteger i = 0; i < remover; i++) {
-            LunaMessage *m = [self.messages objectAtIndex:[indices[i] unsignedIntegerValue]];
-            m.thumbnail = nil;
-        }
-    }
-}
-
 - (void)connectionDidFinishLoading:(NSURLConnection *)connection {
     if (connection != self.connection) {
         return;
     }
     NSData *data = self.responseData;
     NSInteger statusCode = self.responseStatusCode;
-    BOOL eraImagem = self.imageResponsePending;
-    self.imageResponsePending = NO;
     self.connection = nil;
     self.responseData = nil;
     [self endSending];
-    if (eraImagem) {
-        [self handleImageResponseData:data statusCode:statusCode];
-    } else {
-        [self handleResponseData:data statusCode:statusCode];
-    }
+    [self handleResponseData:data statusCode:statusCode];
 }
 
 - (void)connection:(NSURLConnection *)connection didFailWithError:(NSError *)error {

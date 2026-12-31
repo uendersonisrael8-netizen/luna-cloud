@@ -1,6 +1,7 @@
 #import "LunaChatViewController.h"
 #import "LunaVoiceClient.h"
 #import <QuartzCore/QuartzCore.h>
+#import <MediaPlayer/MediaPlayer.h>
 #import <dispatch/dispatch.h>
 #import <math.h>
 #import <stdlib.h>
@@ -14,8 +15,18 @@ static NSString * const kLunaDefaultRenderURL = @"https://luna-cloud-1sta.onrend
 static NSString * const kLunaMessageCellIdentifier = @"LunaMessageCell";
 static NSString * const kLunaTypingCellIdentifier = @"LunaTypingCell";
 static NSInteger const kLunaConfigAlertTag = 1001;
+static NSInteger const kLunaBrowserAlertTag = 1002;
+static NSInteger const kLunaVideoAlertTag = 1003;
 static NSUInteger const kLunaMaxMessageLength = 2000;
 static NSUInteger const kLunaMaxMessages = 20; // mantem so as ultimas 20 na tela (RAM limitada)
+static NSUInteger const kLunaMaxBuscaResultados = 5; // limita resultados na tela (RAM limitada)
+static NSTimeInterval const kLunaBuscaTimeoutSeconds = 10.0;
+static NSTimeInterval const kLunaVideoTimeoutSeconds = 15.0;
+
+// Tags que a IA insere na resposta para acionar acoes no app nativo.
+static NSString * const kLunaTagBuscarWeb = @"[BUSCAR_WEB:";
+static NSString * const kLunaTagBuscarVideo = @"[BUSCAR_VIDEO:";
+static NSString * const kLunaTagFechamento = @"]";
 
 static CGFloat const kLunaHeaderHeight = 52.0f;
 static CGFloat const kLunaHeaderButtonSize = 44.0f;
@@ -611,6 +622,17 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @property (nonatomic, copy) NSString *voiceLunaText;
 @property (nonatomic, strong) NSMutableArray *voiceHistory;
 
+// Navegador proprio (modo leitura) para iOS 7: UIWebView leve que carrega
+// /browse?url=... do servidor, evitando erros de certificado SSL no Safari antigo.
+@property (nonatomic, strong) UIWebView *browserWebView;
+@property (nonatomic, strong) UIView *browserContainerView;
+@property (nonatomic, assign) BOOL browserVisible;
+
+// Player nativo de video para iOS 7 (MPMoviePlayerController), sem UIWebView.
+@property (nonatomic, strong) MPMoviePlayerController *videoPlayer;
+@property (nonatomic, assign) BOOL videoPlayerReady;
+@property (nonatomic, copy) NSString *ultimoLinkBusca;
+
 @end
 
 @implementation LunaChatViewController
@@ -632,6 +654,8 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     self.reconnectDelay = kLunaReconnectInitialDelay;
     self.voiceHistory = [NSMutableArray array];
     self.messages = [NSMutableArray arrayWithCapacity:32];
+    self.browserVisible = NO;
+    self.videoPlayerReady = NO;
     [self.messages addObject:[LunaMessage messageWithRole:LunaMessageRoleLuna
                                                      text:@"Olá! Eu sou a Luna. Como posso ajudar você hoje?"]];
 
@@ -811,6 +835,11 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     self.voiceClient.delegate = nil;
     [self.voiceClient stop];
     self.voiceClient = nil;
+    [self fecharNavegadorLeve];
+    if (self.videoPlayer != nil) {
+        [self.videoPlayer stop];
+        self.videoPlayer = nil;
+    }
     NSURLConnection *activeConnection = self.connection;
     self.connection = nil;
     [activeConnection cancel];
@@ -859,6 +888,8 @@ static UIImage *LunaStopIconImage(CGFloat size) {
             [self.messages removeObjectAtIndex:0];
         }
         [self.tableView reloadData];
+        // Libera navegador e player de vídeo para recuperar memória.
+        [self liberarRecursosPesados];
     }
 }
 
@@ -1693,6 +1724,429 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     return cell;
 }
 
+#pragma mark - Busca web, video e navegador leve (servidor)
+
+// Extrai todas as tags [BUSCAR_WEB: termo] da resposta da IA.
+- (NSArray *)extrairTagsBuscarWebDeTexto:(NSString *)texto {
+    NSMutableArray *tags = [NSMutableArray array];
+    if (texto == nil) {
+        return tags;
+    }
+    NSRange range = NSMakeRange(0, [texto length]);
+    while (YES) {
+        NSRange inicio = [texto rangeOfString:kLunaTagBuscarWeb options:NSLiteralSearch range:range];
+        if (inicio.location == NSNotFound) {
+            break;
+        }
+        NSRange fim = [texto rangeOfString:kLunaTagFechamento options:NSLiteralSearch range:NSMakeRange(NSMaxRange(inicio), [texto length] - NSMaxRange(inicio))];
+        if (fim.location == NSNotFound) {
+            break;
+        }
+        NSRange conteudoRange = NSMakeRange(NSMaxRange(inicio), fim.location - NSMaxRange(inicio));
+        NSString *termo = [texto substringWithRange:conteudoRange];
+        termo = [termo stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([termo length] > 0) {
+            [tags addObject:termo];
+        }
+        range = NSMakeRange(NSMaxRange(fim), [texto length] - NSMaxRange(fim));
+    }
+    return tags;
+}
+
+// Extrai a primeira tag [BUSCAR_VIDEO: termo] da resposta da IA.
+- (NSString *)extrairPrimeiraTagBuscarVideoDeTexto:(NSString *)texto {
+    if (texto == nil) {
+        return nil;
+    }
+    NSRange inicio = [texto rangeOfString:kLunaTagBuscarVideo options:NSLiteralSearch];
+    if (inicio.location == NSNotFound) {
+        return nil;
+    }
+    NSRange fim = [texto rangeOfString:kLunaTagFechamento options:NSLiteralSearch range:NSMakeRange(NSMaxRange(inicio), [texto length] - NSMaxRange(inicio))];
+    if (fim.location == NSNotFound) {
+        return nil;
+    }
+    NSRange conteudoRange = NSMakeRange(NSMaxRange(inicio), fim.location - NSMaxRange(inicio));
+    NSString *termo = [texto substringWithRange:conteudoRange];
+    return [termo stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+// Remove as tags de busca da resposta antes de exibir para o usuario.
+- (NSString *)removerTagsDeBuscaDeTexto:(NSString *)texto {
+    if (texto == nil) {
+        return @"";
+    }
+    NSMutableString *limpo = [NSMutableString stringWithString:texto];
+    // Remove [BUSCAR_WEB: ...]
+    NSRange range = NSMakeRange(0, [limpo length]);
+    while (YES) {
+        NSRange inicio = [limpo rangeOfString:kLunaTagBuscarWeb options:NSLiteralSearch range:range];
+        if (inicio.location == NSNotFound) {
+            break;
+        }
+        NSRange fim = [limpo rangeOfString:kLunaTagFechamento options:NSLiteralSearch range:NSMakeRange(NSMaxRange(inicio), [limpo length] - NSMaxRange(inicio))];
+        if (fim.location == NSNotFound) {
+            break;
+        }
+        [limpo replaceCharactersInRange:NSMakeRange(inicio.location, NSMaxRange(fim) - inicio.location) withString:@""];
+        range = NSMakeRange(inicio.location, [limpo length] - inicio.location);
+    }
+    // Remove [BUSCAR_VIDEO: ...]
+    range = NSMakeRange(0, [limpo length]);
+    while (YES) {
+        NSRange inicio = [limpo rangeOfString:kLunaTagBuscarVideo options:NSLiteralSearch range:range];
+        if (inicio.location == NSNotFound) {
+            break;
+        }
+        NSRange fim = [limpo rangeOfString:kLunaTagFechamento options:NSLiteralSearch range:NSMakeRange(NSMaxRange(inicio), [limpo length] - NSMaxRange(inicio))];
+        if (fim.location == NSNotFound) {
+            break;
+        }
+        [limpo replaceCharactersInRange:NSMakeRange(inicio.location, NSMaxRange(fim) - inicio.location) withString:@""];
+        range = NSMakeRange(inicio.location, [limpo length] - inicio.location);
+    }
+    return [NSString stringWithString:limpo];
+}
+
+// Processa as tags [BUSCAR_WEB:] e [BUSCAR_VIDEO:] na resposta da IA.
+- (void)processarTagsNaResposta:(NSString *)resposta {
+    if (resposta == nil || [resposta length] == 0) {
+        return;
+    }
+
+    // 1. Buscas web
+    NSArray *tagsWeb = [self extrairTagsBuscarWebDeTexto:resposta];
+    if ([tagsWeb count] > 0) {
+        // Processa somente a primeira tag de busca para não sobrecarregar o iPad 1.
+        NSString *termo = [tagsWeb objectAtIndex:0];
+        [self buscarWebNoServidorComTermo:termo];
+    }
+
+    // 2. Busca de vídeo
+    NSString *termoVideo = [self extrairPrimeiraTagBuscarVideoDeTexto:resposta];
+    if (termoVideo != nil && [termoVideo length] > 0) {
+        [self buscarVideoNoServidorComTermo:termoVideo];
+    }
+}
+
+// Consulta a rota /search do servidor e exibe os resultados na conversa.
+- (void)buscarWebNoServidorComTermo:(NSString *)termo {
+    if (termo == nil || [termo length] == 0) {
+        return;
+    }
+    NSString *baseURL = [self configuredServerBaseURL];
+    if (baseURL == nil) {
+        return;
+    }
+    NSString *urlString = [baseURL stringByAppendingFormat:@"/search?q=%@", [termo stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]]];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (url == nil) {
+        return;
+    }
+
+    self.typingStatusText = @"Buscando na web...";
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:kLunaBuscaTimeoutSeconds];
+    [request setHTTPMethod:@"GET"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"LunaIA/2.11" forHTTPHeaderField:@"User-Agent"];
+
+    __weak LunaChatViewController *weakSelf = self;
+    [NSURLConnection sendAsynchronousRequest:request
+                                       queue:[NSOperationQueue mainQueue]
+                           completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
+                               LunaChatViewController *strongSelf = weakSelf;
+                               if (strongSelf == nil) {
+                                   return;
+                               }
+                               strongSelf.typingStatusText = nil;
+                               if (error != nil) {
+                                   [strongSelf addMessageWithRole:LunaMessageRoleNotice
+                                                       text:[@"Não foi possível buscar na web agora." stringByAppendingString:(error.localizedDescription != nil ? @" (" : @"")]];
+                                   return;
+                               }
+                               NSDictionary *json = nil;
+                               if ([data length] > 0) {
+                                   NSError *parseError = nil;
+                                   id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseError];
+                                   if ([parsed isKindOfClass:[NSDictionary class]]) {
+                                       json = (NSDictionary *)parsed;
+                                   }
+                               }
+                               NSArray *resultados = nil;
+                               if ([[json objectForKey:@"resultados"] isKindOfClass:[NSArray class]]) {
+                                   resultados = [json objectForKey:@"resultados"];
+                               }
+                               if (resultados == nil || [resultados count] == 0) {
+                                   [strongSelf addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados agora."];
+                                   return;
+                               }
+                               NSMutableArray *linhas = [NSMutableArray array];
+                               NSUInteger limite = MIN([resultados count], kLunaMaxBuscaResultados);
+                               for (NSUInteger i = 0; i < limite; i += 1) {
+                                   NSDictionary *item = [resultados objectAtIndex:i];
+                                   if (![item isKindOfClass:[NSDictionary class]]) {
+                                       continue;
+                                   }
+                                   id tituloObj = [item objectForKey:@"titulo"];
+                                   id linkObj = [item objectForKey:@"link"];
+                                   id resumoObj = [item objectForKey:@"resumo"];
+                                   NSString *titulo = [tituloObj isKindOfClass:[NSString class]] ? (NSString *)tituloObj : @"";
+                                   NSString *link = [linkObj isKindOfClass:[NSString class]] ? (NSString *)linkObj : @"";
+                                   NSString *resumo = [resumoObj isKindOfClass:[NSString class]] ? (NSString *)resumoObj : @"";
+                                   if ([titulo length] == 0 || [link length] == 0) {
+                                       continue;
+                                   }
+                                   if ([titulo length] > 90) {
+                                       titulo = [[titulo substringToIndex:90] stringByAppendingString:@"..."];
+                                   }
+                                   if ([resumo length] > 140) {
+                                       resumo = [[resumo substringToIndex:140] stringByAppendingString:@"..."];
+                                   }
+                                   NSString *linha = [NSString stringWithFormat:@"%lu. %@\n%@\n%@", (unsigned long)(i + 1), titulo, resumo];
+                                   [linhas addObject:linha];
+                                   // Guarda o link para abertura posterior (apenas o primeiro eh clicavel por now).
+                                   if (i == 0) {
+                                       strongSelf.ultimoLinkBusca = link;
+                                   }
+                               }
+                               if ([linhas count] == 0) {
+                                   [strongSelf addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados válidos agora."];
+                                   return;
+                               }
+                               NSString *texto = [NSString stringWithFormat:@"Resultados da busca:\n%@", [linhas componentsJoinedByString:@"\n\n"]];
+                               [strongSelf addMessageWithRole:LunaMessageRoleNotice text:texto];
+                           }];
+}
+
+// Consulta a rota /video do servidor e abre o vídeo no player nativo do iPad.
+- (void)buscarVideoNoServidorComTermo:(NSString *)termo {
+    if (termo == nil || [termo length] == 0) {
+        return;
+    }
+    NSString *baseURL = [self configuredServerBaseURL];
+    if (baseURL == nil) {
+        return;
+    }
+    NSString *urlString = [baseURL stringByAppendingFormat:@"/video?q=%@", [termo stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]]];
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (url == nil) {
+        return;
+    }
+
+    self.typingStatusText = @"Procurando vídeo...";
+
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:kLunaVideoTimeoutSeconds];
+    [request setHTTPMethod:@"GET"];
+    [request setValue:@"application/json" forHTTPHeaderField:@"Accept"];
+    [request setValue:@"LunaIA/2.11" forHTTPHeaderField:@"User-Agent"];
+
+    __weak LunaChatViewController *weakSelf = self;
+    [NSURLConnection sendAsynchronousRequest:request
+                                       queue:[NSOperationQueue mainQueue]
+                           completionHandler:^(NSURLResponse *response, NSData *data, NSError *error) {
+                               LunaChatViewController *strongSelf = weakSelf;
+                               if (strongSelf == nil) {
+                                   return;
+                               }
+                               strongSelf.typingStatusText = nil;
+                               if (error != nil) {
+                                   [strongSelf addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível encontrar o vídeo agora."];
+                                   return;
+                               }
+                               NSDictionary *json = nil;
+                               if ([data length] > 0) {
+                                   NSError *parseError = nil;
+                                   id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&parseError];
+                                   if ([parsed isKindOfClass:[NSDictionary class]]) {
+                                       json = (NSDictionary *)parsed;
+                                   }
+                               }
+                               id urlObj = [json objectForKey:@"url"];
+                               id tituloObj = [json objectForKey:@"titulo"];
+                               NSString *urlVideo = [urlObj isKindOfClass:[NSString class]] ? (NSString *)urlObj : @"";
+                               NSString *tituloVideo = [tituloObj isKindOfClass:[NSString class]] ? (NSString *)tituloObj : @"Vídeo";
+                               if ([urlVideo length] == 0) {
+                                   id erroObj = [json objectForKey:@"erro"];
+                                   NSString *erro = [erroObj isKindOfClass:[NSString class]] ? (NSString *)erroObj : @"Extrator de vídeo indisponível.";
+                                   [strongSelf addMessageWithRole:LunaMessageRoleNotice text:erro];
+                                   return;
+                               }
+                               NSURL *videoURL = [NSURL URLWithString:urlVideo];
+                               if (videoURL == nil) {
+                                   [strongSelf addMessageWithRole:LunaMessageRoleNotice text:@"URL do vídeo inválida."];
+                                   return;
+                               }
+                               [strongSelf abrirVideoNoPlayerNativo:videoURL titulo:tituloVideo];
+                           }];
+}
+
+// Exibe resultados de busca web ja recebidos do servidor (nao faz nova requisicao HTTP).
+- (void)exibirResultadosBuscaWeb:(NSString *)termo resultados:(NSArray *)resultados {
+    if (resultados == nil || [resultados count] == 0) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados agora."];
+        return;
+    }
+    NSMutableArray *linhas = [NSMutableArray array];
+    NSUInteger limite = MIN([resultados count], kLunaMaxBuscaResultados);
+    for (NSUInteger i = 0; i < limite; i += 1) {
+        NSDictionary *item = [resultados objectAtIndex:i];
+        if (![item isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        id tituloObj = [item objectForKey:@"titulo"];
+        id linkObj = [item objectForKey:@"link"];
+        id resumoObj = [item objectForKey:@"resumo"];
+        NSString *titulo = [tituloObj isKindOfClass:[NSString class]] ? (NSString *)tituloObj : @"";
+        NSString *link = [linkObj isKindOfClass:[NSString class]] ? (NSString *)linkObj : @"";
+        NSString *resumo = [resumoObj isKindOfClass:[NSString class]] ? (NSString *)resumoObj : @"";
+        if ([titulo length] == 0 || [link length] == 0) {
+            continue;
+        }
+        if ([titulo length] > 90) {
+            titulo = [[titulo substringToIndex:90] stringByAppendingString:@"..."];
+        }
+        if ([resumo length] > 140) {
+            resumo = [[resumo substringToIndex:140] stringByAppendingString:@"..."];
+        }
+        NSString *linha = [NSString stringWithFormat:@"%lu. %@\n%@\n%@", (unsigned long)(i + 1), titulo, resumo];
+        [linhas addObject:linha];
+        if (i == 0) {
+            self.ultimoLinkBusca = link;
+        }
+    }
+    if ([linhas count] == 0) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados válidos agora."];
+        return;
+    }
+    NSString *texto = [NSString stringWithFormat:@"Resultados da busca por \"%@\":\n%@", termo, [linhas componentsJoinedByString:@"\n\n"]];
+    [self addMessageWithRole:LunaMessageRoleNotice text:texto];
+}
+
+// Abre o navegador proprio (UIWebView) carregando /browse?url=... do servidor.
+- (void)abrirNavegadorLeveParaUrl:(NSString *)urlDestino {
+    if (urlDestino == nil || [urlDestino length] == 0) {
+        return;
+    }
+    NSString *baseURL = [self configuredServerBaseURL];
+    if (baseURL == nil) {
+        return;
+    }
+    NSString *browseUrlString = [baseURL stringByAppendingFormat:@"/browse?url=%@", [urlDestino stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]]];
+    NSURL *browseURL = [NSURL URLWithString:browseUrlString];
+    if (browseURL == nil) {
+        return;
+    }
+
+    // Fecha navegador anterior se estiver aberto.
+    [self fecharNavegadorLeve];
+
+    self.browserContainerView = [[UIView alloc] initWithFrame:self.view.bounds];
+    self.browserContainerView.backgroundColor = LunaBackgroundColor();
+    [self.view addSubview:self.browserContainerView];
+
+    self.browserWebView = [[UIWebView alloc] initWithFrame:self.browserContainerView.bounds];
+    self.browserWebView.scalesPageToFit = YES;
+    self.browserWebView.dataDetectorTypes = UIDataDetectorTypeLink;
+    self.browserWebView.backgroundColor = [UIColor whiteColor];
+    [self.browserContainerView addSubview:self.browserWebView];
+
+    // Botao fechar sobreposto ao navegador.
+    UIButton *fecharBtn = [UIButton buttonWithType:UIButtonTypeRoundedRect];
+    [fecharBtn setTitle:@"Fechar" forState:UIControlStateNormal];
+    fecharBtn.frame = CGRectMake(10.0f, 10.0f, 60.0f, 30.0f);
+    [fecharBtn addTarget:self action:@selector(fecharNavegadorLeve) forControlEvents:UIControlEventTouchUpInside];
+    [self.browserContainerView addSubview:fecharBtn];
+
+    self.browserVisible = YES;
+
+    NSURLRequest *request = [NSURLRequest requestWithURL:browseURL
+                                         cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                     timeoutInterval:30.0];
+    [self.browserWebView loadRequest:request];
+
+    [self addMessageWithRole:LunaMessageRoleNotice text:@"Abrindo página no navegador leve (modo leitura)..."];
+}
+
+// Fecha o navegador leve e libera memoria.
+- (void)fecharNavegadorLeve {
+    if (self.browserWebView != nil) {
+        [self.browserWebView stopLoading];
+        self.browserWebView.delegate = nil;
+        [self.browserWebView removeFromSuperview];
+        self.browserWebView = nil;
+    }
+    if (self.browserContainerView != nil) {
+        [self.browserContainerView removeFromSuperview];
+        self.browserContainerView = nil;
+    }
+    self.browserVisible = NO;
+}
+
+// Abre o vídeo no player nativo do iOS 7 (MPMoviePlayerController), sem UIWebView.
+- (void)abrirVideoNoPlayerNativo:(NSURL *)urlVideo titulo:(NSString *)titulo {
+    if (urlVideo == nil) {
+        return;
+    }
+    // Libera player anterior se houver.
+    if (self.videoPlayer != nil) {
+        [self.videoPlayer stop];
+        self.videoPlayer = nil;
+    }
+
+    self.videoPlayer = [[MPMoviePlayerController alloc] initWithContentURL:urlVideo];
+    if (self.videoPlayer == nil) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:@"Não foi possível iniciar o player de vídeo."];
+        return;
+    }
+
+    self.videoPlayer.controlStyle = MPMovieControlStyleDefault;
+    self.videoPlayer.scalingMode = MPMovieScalingModeAspectFit;
+    self.videoPlayer.shouldAutoplay = NO;
+
+    // Notificacao de termino para liberar memoria.
+    [[NSNotificationCenter defaultCenter] addObserver:self
+                                             selector:@selector(videoPlaybackDidFinish:)
+                                                 name:MPMoviePlayerPlaybackDidFinishNotification
+                                               object:self.videoPlayer];
+
+    // Apresenta em tela cheia sobre a view atual.
+    self.videoPlayer.view.frame = self.view.bounds;
+    [self.view addSubview:self.videoPlayer.view];
+    self.videoPlayer.fullscreen = YES;
+    [self.videoPlayer play];
+
+    if ([titulo length] > 0) {
+        [self addMessageWithRole:LunaMessageRoleNotice text:[@"Reproduzindo: " stringByAppendingString:titulo]];
+    }
+}
+
+- (void)videoPlaybackDidFinish:(NSNotification *)notification {
+    if (self.videoPlayer != nil) {
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:MPMoviePlayerPlaybackDidFinishNotification
+                                                      object:self.videoPlayer];
+        [self.videoPlayer stop];
+        self.videoPlayer = nil;
+    }
+}
+
+// Libera recursos pesados (navegador e player) quando o iPad avisa de RAM baixa.
+- (void)liberarRecursosPesados {
+    [self fecharNavegadorLeve];
+    if (self.videoPlayer != nil) {
+        [self.videoPlayer stop];
+        [[NSNotificationCenter defaultCenter] removeObserver:self
+                                                        name:MPMoviePlayerPlaybackDidFinishNotification
+                                                      object:self.videoPlayer];
+        self.videoPlayer = nil;
+    }
+}
+
 #pragma mark - Imagem e anexos
 
 - (NSString *)typingStatusForMessage:(NSString *)message hasImage:(BOOL)hasImage {
@@ -1972,11 +2426,46 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     if ([[json objectForKey:@"fontes"] isKindOfClass:[NSArray class]]) {
         fontes = [json objectForKey:@"fontes"];
     }
+    // Novos campos: resultados de busca web e video enviados pelo servidor.
+    NSArray *buscaWeb = nil;
+    if ([[json objectForKey:@"busca_web"] isKindOfClass:[NSArray class]]) {
+        buscaWeb = [json objectForKey:@"busca_web"];
+    }
+    NSDictionary *buscaVideo = nil;
+    if ([[json objectForKey:@"busca_video"] isKindOfClass:[NSDictionary class]]) {
+        buscaVideo = [json objectForKey:@"busca_video"];
+    }
 
     if (statusCode >= 200 && statusCode < 300 && [resposta length] > 0) {
         [self confirmActiveServerReachable];
         [self addMessageWithRole:LunaMessageRoleLuna text:resposta];
         [self showSourcesIfAny:fontes];
+        // Processa resultados de busca web enviados pelo servidor.
+        if (buscaWeb != nil && [buscaWeb count] > 0) {
+            // Processa somente o primeiro resultado de busca para não sobrecarregar o iPad 1.
+            NSDictionary *primeira = [buscaWeb objectAtIndex:0];
+            if ([primeira isKindOfClass:[NSDictionary class]]) {
+                id termoObj = [primeira objectForKey:@"termo"];
+                id resultadosObj = [primeira objectForKey:@"resultados"];
+                NSString *termo = [termoObj isKindOfClass:[NSString class]] ? (NSString *)termoObj : @"";
+                if ([termo length] > 0 && [resultadosObj isKindOfClass:[NSArray class]]) {
+                    [self exibirResultadosBuscaWeb:termo resultados:(NSArray *)resultadosObj];
+                }
+            }
+        }
+        // Processa resultado de busca de video enviado pelo servidor.
+        if (buscaVideo != nil) {
+            id urlObj = [buscaVideo objectForKey:@"url"];
+            id tituloObj = [buscaVideo objectForKey:@"titulo"];
+            NSString *urlVideo = [urlObj isKindOfClass:[NSString class]] ? (NSString *)urlObj : @"";
+            NSString *tituloVideo = [tituloObj isKindOfClass:[NSString class]] ? (NSString *)tituloObj : @"Vídeo";
+            if ([urlVideo length] > 0) {
+                NSURL *videoURL = [NSURL URLWithString:urlVideo];
+                if (videoURL != nil) {
+                    [self abrirVideoNoPlayerNativo:videoURL titulo:tituloVideo];
+                }
+            }
+        }
         return;
     }
 

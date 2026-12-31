@@ -9,6 +9,7 @@ const express = require('express');
 const sharp = require('sharp');
 const { WebSocket, WebSocketServer } = require('ws');
 const { GoogleGenAI } = require('@google/genai');
+const { execFile } = require('child_process');
 
 const PORT = Number(process.env.PORT) || 3000;
 const GEMINI_API_KEY = (process.env.GEMINI_API_KEY || '').trim();
@@ -86,6 +87,26 @@ const VOZ_VAD_FIM = 'END_SENSITIVITY_LOW';
 const VOZ_VAD_PREFIXO_MS = 250;
 const VOZ_VAD_SILENCIO_MS = 700;
 
+// ===========================================================================
+// Novas rotas: busca web, extrator de video e proxy navegador leve
+// ===========================================================================
+
+const BUSCA_MAX_RESULTADOS = 6;
+const BUSCA_RESUMO_MAX = 220;
+const BUSCA_USER_AGENT = 'LunaCloud/2.11 (assistente pessoal; compatível iPad 1 / iOS 7)';
+
+// Formato preferido para o iPad 1 (H.264 + AAC, até 720p, MP4 progressivo).
+const VIDEO_FORMATO_PREFERIDO = 'best[height<=720][ext=mp4][vcodec^=avc1][acodec^=mp4a]/best[height<=720][ext=mp4]/best[ext=mp4]/best';
+const VIDEO_TIMEOUT_MS = 20000;
+
+// Limite de bytes para conteudo baixado pelo proxy de navegador (evita encher RAM do iPad 1).
+const BROWSE_MAX_BYTOS = 256 * 1024;
+const BROWSE_TIMEOUT_MS = 15000;
+
+// Tags que a IA pode inserir na resposta para acionar buscas no app nativo.
+const TAG_BUSCAR_WEB = '[BUSCAR_WEB:';
+const TAG_BUSCAR_VIDEO = '[BUSCAR_VIDEO:';
+
 const PERSONALIDADE = [
   'Você é a Luna, uma assistente amigável, inteligente e direta.',
   'Responda sempre em português do Brasil, com textos curtos e claros.',
@@ -106,7 +127,10 @@ const INSTRUCAO_FERRAMENTAS = [
   'Se a pessoa perguntar algo que você já sabe com segurança, responda direto sem usar ferramentas.',
   'Quando usar uma ferramenta, baseie a resposta nos dados retornados, informe que são dados atuais e destaque datas quando existirem.',
   'Identifique quando uma informação que você conhece pode estar desatualizada e prefira confirmar com a ferramenta.',
-  'Nunca invente fontes, links ou dados. Os links das fontes são exibidos automaticamente pelo aplicativo, então não escreva URLs nem Markdown na resposta.'
+  'Nunca invente fontes, links ou dados. Os links das fontes são exibidos automaticamente pelo aplicativo, então não escreva URLs nem Markdown na resposta.',
+  'Se precisar buscar algo na web que não seja clima, use a tag [BUSCAR_WEB: termo] no final da resposta. O aplicativo vai abrir os resultados para a pessoa.',
+  'Se a pessoa pedir um vídeo ou quiser assistir algo, use a tag [BUSCAR_VIDEO: termo] no final da resposta. O aplicativo vai abrir o vídeo no player nativo do iPad.',
+  'Não use Markdown, asteriscos, cerquilhas, tabelas, blocos de código, links formatados nem emojis. Escreva texto simples.'
 ].join(' ');
 
 const FERRAMENTAS_LOCAIS = [
@@ -644,6 +668,188 @@ async function pesquisarWeb(consulta) {
   };
 }
 
+// ===========================================================================
+// Busca web leve via DuckDuckGo HTML (sem chave de API paga)
+// ===========================================================================
+
+function limparResultadoBusca(titulo, link, resumo) {
+  const t = (titulo || '').replace(/\s+/g, ' ').trim().slice(0, 200);
+  const l = (link || '').trim().slice(0, 500);
+  const r = (resumo || '').replace(/\s+/g, ' ').trim().slice(0, BUSCA_RESUMO_MAX);
+  if (!t || !/^https?:\/\//i.test(l)) return null;
+  return { titulo: t, link: l, resumo: r };
+}
+
+function extrairResultadosDuckDuckGo(html) {
+  const resultados = [];
+  // DuckDuckGo HTML usa blocos com classe "result" e links "result__a".
+  const blocos = String(html || '').match(/<div[^>]*class="[^"]*result[^"]*"[\s\S]*?<\/div>/gi) || [];
+  for (let i = 0; i < blocos.length && resultados.length < BUSCA_MAX_RESULTADOS; i += 1) {
+    const bloco = blocos[i];
+    const linkMatch = bloco.match(/<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/i);
+    const resumoMatch = bloco.match(/<a[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/a>/i) ||
+                        bloco.match(/<div[^>]*class="result__snippet"[^>]*>([\s\S]*?)<\/div>/i);
+    if (!linkMatch) continue;
+    let link = linkMatch[1];
+    // DDG pode usar redirecionamento duplo (uddg=).
+    const uddg = link.match(/uddg=([^&]+)/);
+    if (uddg) {
+      try { link = decodeURIComponent(uddg[1]); } catch (erro) {}
+    }
+    let titulo = limparHtml(linkMatch[2] || '');
+    let resumo = '';
+    if (resumoMatch) resumo = limparHtml(resumoMatch[1] || resumoMatch[2] || '');
+    const item = limparResultadoBusca(titulo, link, resumo);
+    if (item) resultados.push(item);
+  }
+  return resultados;
+}
+
+async function buscarDuckDuckGoHtml(consulta) {
+  const url = 'https://html.duckduckgo.com/html/?q=' + encodeURIComponent(consulta);
+  const html = await buscarTexto(url, {
+    'User-Agent': BUSCA_USER_AGENT,
+    'Accept': 'text/html,application/xhtml+xml',
+    'Accept-Language': 'pt-BR,pt;q=0.9'
+  });
+  return extrairResultadosDuckDuckGo(html);
+}
+
+// ===========================================================================
+// Extrator de vídeo compatível com iPad 1 (yt-dlp -> MP4 H.264 + AAC)
+// ===========================================================================
+
+function ehUrlVideoPlataforma(texto) {
+  const t = (texto || '').trim();
+  if (!t) return false;
+  try {
+    const url = new URL(t);
+    const host = (url.hostname || '').toLowerCase();
+    return host.includes('youtube.com') ||
+           host.includes('youtu.be') ||
+           host.includes('vimeo.com') ||
+           host.includes('dailymotion.com') ||
+           host.includes('facebook.com') ||
+           host.includes('instagram.com') ||
+           host.includes('tiktok.com');
+  } catch (erro) {
+    return false;
+  }
+}
+
+async function extrairVideoDireto(entrada) {
+  // Tenta chamar o binário yt-dlp se estiver instalado no servidor.
+  return new Promise(function (resolver, rejeitar) {
+    const args = [
+      '--no-playlist',
+      '--skip-download',
+      '--get-url',
+      '--get-title',
+      '--format', VIDEO_FORMATO_PREFERIDO,
+      '--no-warnings',
+      '--quiet',
+      entrada
+    ];
+    execFile('yt-dlp', args, { timeout: VIDEO_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, function (erro, stdout, stderr) {
+      if (erro) {
+        rejeitar(new Error('yt-dlp nao disponível ou falhou: ' + (erro && erro.message ? erro.message : String(erro))));
+        return;
+      }
+      const linhas = String(stdout || '').split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+      if (linhas.length < 2) {
+        rejeitar(new Error('yt-dlp nao retornou URL de vídeo.'));
+        return;
+      }
+      const urlVideo = linhas[linhas.length - 1];
+      const titulo = linhas.slice(0, linhas.length - 1).join(' ').slice(0, 200) || 'Vídeo';
+      if (!/^https?:\/\//i.test(urlVideo)) {
+        rejeitar(new Error('yt-dlp retornou URL inválida.'));
+        return;
+      }
+      resolver({ url: urlVideo, titulo: titulo });
+    });
+  });
+}
+
+// ===========================================================================
+// Proxy de navegador leve (modo leitura) para iOS 7 / iPad 1
+// Baixa a pagina no servidor, remove scripts/anuncios e devolve HTML basico.
+// ===========================================================================
+
+function limparHtmlParaIos7(html, urlOrigem) {
+  let texto = String(html || '');
+
+  // Remove tudo entre script e style (incluindo conteudo).
+  texto = texto.replace(/<script[\s\S]*?<\/script>/gi, ' ');
+  texto = texto.replace(/<style[\s\S]*?<\/style>/gi, ' ');
+
+  // Remove comentarios HTML.
+  texto = texto.replace(/<!--[\s\S]*?-->/gi, ' ');
+
+  // Remove iframes, objetos, embeds (flash, videos incorporados pesados).
+  texto = texto.replace(/<(iframe|object|embed|applet|video|audio)[\s\S]*?<\/(iframe|object|embed|applet|video|audio)>/gi, ' ');
+
+  // Remove tags de noscript, link, meta (exceto title).
+  texto = texto.replace(/<(noscript|link|meta|base|head)[\s\S]*?>/gi, ' ');
+
+  // Converte cabecalhos em negrito simples (sem markdown complexo).
+  texto = texto.replace(/<h([1-6])[^>]*>([\s\S]*?)<\/h[1-6]>/gi, '<div style="font-weight:bold;font-size:1.2em;margin:8px 0;">$2</div>');
+
+  // Converte paragrafos e quebras.
+  texto = texto.replace(/<p[^>]*>([\s\S]*?)<\/p>/gi, '<div>$1</div>');
+  texto = texto.replace(/<br\s*\/?>/gi, '\n');
+  texto = texto.replace(/<\/div>/gi, '</div>\n');
+
+  // Remove demais tags HTML, mantendo apenas texto e alguns elementos simples.
+  texto = texto.replace(/<[^>]+>/g, ' ');
+
+  // Decodifica entidades XML.
+  texto = decodificarEntidadesXml(texto);
+
+  // Colapsa espacos e quebras excessivas.
+  texto = texto.replace(/[ \t]+/g, ' ');
+  texto = texto.replace(/\n\s*\n/g, '\n');
+  texto = texto.trim();
+
+  const title = new URL(urlOrigem || 'https://example.com').hostname || 'Página';
+  const htmlSimples = [
+    '<!DOCTYPE html>',
+    '<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">',
+    '<title>' + decodificarEntidadesXml(title) + '</title>',
+    '<style>body{font-family:sans-serif;font-size:16px;line-height:1.5;color:#333;background:#fff;padding:12px;} a{color:#0066cc;text-decoration:underline;} .fonte{font-size:12px;color:#666;margin-top:16px;}</style>',
+    '</head><body>',
+    '<h1>' + decodificarEntidadesXml(title) + '</h1>',
+    '<div>' + texto.replace(/\n/g, '<br>') + '</div>',
+    '<div class="fonte">Fonte: ' + decodificarEntidadesXml(urlOrigem) + '</div>',
+    '</body></html>'
+  ].join('\n');
+  return htmlSimples;
+}
+
+async function buscarPaginaParaProxy(urlDestino) {
+  const resposta = await fetchComLimite(urlDestino, {
+    'User-Agent': BUSCA_USER_AGENT,
+    'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+    'Accept-Language': 'pt-BR,pt;q=0.9'
+  }, BROWSE_TIMEOUT_MS);
+  if (!resposta.ok) {
+    const erro = new Error('HTTP ' + resposta.status + ' ao buscar ' + new URL(urlDestino).hostname);
+    throw erro;
+  }
+  const tipo = (resposta.headers.get('content-type') || '').toLowerCase();
+  if (!tipo.includes('text/html') && !tipo.includes('application/xhtml')) {
+    // Se nao for HTML, devolve como texto simples.
+    const texto = await resposta.text();
+    return { html: '<pre>' + decodificarEntidadesXml(texto) + '</pre>', url: urlDestino };
+  }
+  const texto = await resposta.text();
+  return { html: texto, url: urlDestino };
+}
+
+// ===========================================================================
+// Normalizacao de imagem (mantida)
+// ===========================================================================
+
 async function normalizarImagem(imagemBruta) {
   if (imagemBruta === undefined || imagemBruta === null || imagemBruta === '') return null;
   if (typeof imagemBruta !== 'string') {
@@ -939,9 +1145,52 @@ async function perguntarParaLuna(historico, textoUsuario, imagem) {
     passosModelo = passosParaHistorico(interacao, texto);
   }
 
+  // Detecta tags que o app nativo deve tratar: [BUSCAR_WEB: termo] e [BUSCAR_VIDEO: termo].
+  const buscaWebResultados = [];
+  const buscaVideoResultado = {};
+  const textoSemTags = texto.replace(/\[BUSCAR_WEB:[^\]]*\]/gi, '').replace(/\[BUSCAR_VIDEO:[^\]]*\]/gi, '').replace(/\s+/g, ' ').trim();
+
+  const tagsWeb = texto.match(/\[BUSCAR_WEB:\s*([^\]]+)\]/gi) || [];
+  for (let i = 0; i < tagsWeb.length; i += 1) {
+    const m = tagsWeb[i].match(/\[BUSCAR_WEB:\s*([^\]]+)\]/i);
+    if (!m) continue;
+    const termo = m[1].trim();
+    try {
+      const resultado = await buscarDuckDuckGoHtml(termo).catch(function () { return []; });
+      if (resultado && resultado.length > 0) {
+        buscaWebResultados.push({ termo: termo, resultados: resultado.slice(0, BUSCA_MAX_RESULTADOS) });
+      }
+    } catch (erro) {
+      // Falha silenciosa: a resposta de texto ainda vale.
+    }
+  }
+
+  const tagsVideo = texto.match(/\[BUSCAR_VIDEO:\s*([^\]]+)\]/gi) || [];
+  for (let i = 0; i < tagsVideo.length; i += 1) {
+    const m = tagsVideo[i].match(/\[BUSCAR_VIDEO:\s*([^\]]+)\]/i);
+    if (!m) continue;
+    const termo = m[1].trim();
+    try {
+      const video = await extrairVideoDireto('ytsearch1:' + termo).catch(function () { return null; });
+      if (video) {
+        buscaVideoResultado.url = video.url;
+        buscaVideoResultado.titulo = video.titulo || 'Vídeo';
+        buscaVideoResultado.formato = 'mp4/h264/aac';
+        buscaVideoResultado.resolucao_max = '720p';
+      }
+    } catch (erro) {
+      // Falha silenciosa.
+    }
+    break; // So processa o primeiro pedido de video por turno.
+  }
+
+  const respostaTextoFinal = textoSemTags.length > 0 ? textoSemTags : texto;
+
   return {
-    texto: texto,
+    texto: respostaTextoFinal,
     fontes: fontes.slice(0, MAX_FONTES),
+    busca_web: buscaWebResultados.length > 0 ? buscaWebResultados : undefined,
+    busca_video: Object.keys(buscaVideoResultado).length > 0 ? buscaVideoResultado : undefined,
     turno: { usuario: passoUsuarioHistorico, modelo: passosModelo }
   };
 }
@@ -1557,6 +1806,12 @@ app.post('/chat', async function conversar(req, res) {
     if (resultado.fontes && resultado.fontes.length > 0) {
       respostaJson.fontes = resultado.fontes;
     }
+    if (resultado.busca_web && resultado.busca_web.length > 0) {
+      respostaJson.busca_web = resultado.busca_web;
+    }
+    if (resultado.busca_video && Object.keys(resultado.busca_video).length > 0) {
+      respostaJson.busca_video = resultado.busca_video;
+    }
     return res.json(respostaJson);
   } catch (erro) {
     if (erro && erro.publico) {
@@ -1564,6 +1819,132 @@ app.post('/chat', async function conversar(req, res) {
     }
     registrarErro(erro);
     return res.status(statusHttpDoErro(erro)).json({ erro: mensagemPublicaDoErro(erro) });
+  }
+});
+
+// ===========================================================================
+// Rota /search - busca web leve via DuckDuckGo HTML (sem chave paga)
+// ===========================================================================
+
+app.get('/search', async function buscarWeb(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const consulta = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    if (!consulta) {
+      return res.status(400).json({ erro: 'Informe o parâmetro q com o termo de busca.' });
+    }
+    if (consulta.length > 300) {
+      return res.status(400).json({ erro: 'Termo de busca muito longo.' });
+    }
+
+    const resultados = await buscarDuckDuckGoHtml(consulta).catch(function () { return []; });
+
+    if (resultados.length === 0) {
+      return res.json({ consulta: consulta, resultados: [], observacao: 'Nenhum resultado encontrado agora.' });
+    }
+
+    return res.json({
+      consulta: consulta,
+      resultados: resultados,
+      observacao: 'Resultados públicos obtidos via DuckDuckGo HTML. Confira as datas de publicação.'
+    });
+  } catch (erro) {
+    registrarErro(erro);
+    return res.status(502).json({ erro: 'Não foi possível realizar a busca agora.' });
+  }
+});
+
+// ===========================================================================
+// Rota /video - extrator de vídeo compatível com iPad 1 (yt-dlp -> MP4 H.264/AAC)
+// Aceita /video?q=termo (busca no YouTube) ou /video?url=... (URL direta)
+// Retorna: { url: "https://...mp4", titulo: "...", formato: "mp4/h264/aac" }
+// ===========================================================================
+
+app.get('/video', async function extrairVideo(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const termo = typeof req.query.q === 'string' ? req.query.q.trim() : '';
+    const urlDireta = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+
+    let entrada = '';
+    if (urlDireta) {
+      if (!/^https?:\/\//i.test(urlDireta)) {
+        return res.status(400).json({ erro: 'URL de vídeo inválida.' });
+      }
+      entrada = urlDireta;
+    } else if (termo) {
+      if (termo.length > 200) {
+        return res.status(400).json({ erro: 'Termo de vídeo muito longo.' });
+      }
+      // Busca no YouTube via yt-dlp (ytsearch).
+      entrada = 'ytsearch1:' + termo;
+    } else {
+      return res.status(400).json({ erro: 'Informe o parâmetro q (termo) ou url (endereço direto do vídeo).' });
+    }
+
+    let video;
+    try {
+      video = await extrairVideoDireto(entrada);
+    } catch (erroYtdlp) {
+      // Se yt-dlp nao estiver instalado, avisa claramente.
+      return res.status(502).json({
+        erro: 'Extrator de vídeo indisponível no servidor (yt-dlp não instalado).',
+        detalhe: sanitizarDetalhe(erroYtdlp && erroYtdlp.message ? erroYtdlp.message : String(erroYtdlp))
+      });
+    }
+
+    return res.json({
+      url: video.url,
+      titulo: video.titulo || 'Vídeo',
+      formato: 'mp4/h264/aac',
+      resolucao_max: '720p',
+      origem: entrada
+    });
+  } catch (erro) {
+    registrarErro(erro);
+    return res.status(502).json({ erro: 'Não foi possível extrair o vídeo agora.' });
+  }
+});
+
+// ===========================================================================
+// Rota /browse - proxy navegador leve (modo leitura) para iOS 7 / iPad 1
+// Baixa a pagina no servidor, remove scripts/anuncios e devolve HTML basico.
+// ===========================================================================
+
+app.get('/browse', async function navegarLeve(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const urlDestino = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!urlDestino) {
+      return res.status(400).json({ erro: 'Informe o parâmetro url.' });
+    }
+    if (!/^https?:\/\//i.test(urlDestino)) {
+      return res.status(400).json({ erro: 'URL inválida. Use http:// ou https://.' });
+    }
+
+    const pagina = await buscarPaginaParaProxy(urlDestino).catch(function (erro) {
+      throw new Error('Falha ao carregar página: ' + (erro && erro.message ? erro.message : String(erro)));
+    });
+
+    let corpo = '';
+    let tipo = 'text/html';
+    try {
+      corpo = limparHtmlParaIos7(pagina.html, pagina.url);
+    } catch (erro) {
+      // Fallback: devolve texto bruto simplificado.
+      corpo = '<html><body><pre>' + decodificarEntidadesXml(String(pagina.html || '').slice(0, BROWSE_MAX_BYTOS)) + '</pre></body></html>';
+      tipo = 'text/html';
+    }
+
+    if (Buffer.byteLength(corpo, 'utf8') > BROWSE_MAX_BYTOS) {
+      corpo = corpo.slice(0, BROWSE_MAX_BYTOS) + '\n\n[Conteúdo truncado por limite de tamanho.]';
+    }
+
+    res.setHeader('Content-Type', tipo + '; charset=utf-8');
+    res.send(corpo);
+  } catch (erro) {
+    registrarErro(erro);
+    return res.status(502).json({ erro: 'Não foi possível carregar a página agora.' });
   }
 });
 

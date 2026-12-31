@@ -134,6 +134,61 @@ O botão preto circular com microfone ao lado do campo inicia a conversa por voz
 - `GET /health` — verificação simples de saúde (`{ "ok": true, "servico": "luna-cloud" }`).
 - `GET /ping` — verificação leve usada pelo keepalive (`{ "ok": true }`).
 
+### Novas rotas: busca web, vídeo e navegador leve
+
+#### `GET /search?q=...`
+
+Busca na web usando DuckDuckGo HTML (sem chave de API paga) e retorna JSON limpo com títulos, links e resumos:
+
+```json
+{
+  "consulta": "clima hoje são paulo",
+  "resultados": [
+    { "titulo": "Clima em São Paulo", "link": "https://...", "resumo": "..." }
+  ],
+  "observacao": "Resultados públicos obtidos via DuckDuckGo HTML."
+}
+```
+
+#### `GET /video?q=...` ou `GET /video?url=...`
+
+Extrai a URL direta de stream de vídeo compatível com o iPad 1 (MP4, codec H.264 + áudio AAC, até 720p) usando `yt-dlp`. Requer o binário `yt-dlp` instalado no servidor (veja abaixo).
+
+```json
+{
+  "url": "https://r1---sn-....googlevideo.com/videoplayback?...&mp4",
+  "titulo": "Nome do vídeo",
+  "formato": "mp4/h264/aac",
+  "resolucao_max": "720p"
+}
+```
+
+- Se `q` for informado, busca no YouTube via `ytsearch1:`.
+- Se `url` for informado, extrai diretamente dessa URL (YouTube, Vimeo, etc.).
+
+#### `GET /browse?url=...`
+
+Proxy de navegador leve (modo leitura) para iOS 7 / iPad 1. Baixa a página no servidor (resolvendo TLS 1.2/1.3 e HTTPS moderno), remove scripts, estilos, iframes, anúncios e outros elementos pesados, e devolve HTML básico formatado para o Safari antigo abrir sem erros de certificado SSL.
+
+**Dependência no servidor (Render ou local):** o extrator de vídeo precisa do `yt-dlp` instalado. No Docker/Render, adicione ao seu `Dockerfile` ou `render.yaml`:
+
+```dockerfile
+RUN apt-get update && apt-get install -y python3 python3-pip ffmpeg \
+  && pip3 install yt-dlp
+```
+
+Sem o `yt-dlp`, a rota `/video` retorna erro 502 informando que o extrator não está disponível; as demais rotas continuam funcionando normalmente.
+
+### Fluxo no app nativo (iOS 7 / iPad 1)
+
+Quando a resposta da IA contém as tags `[BUSCAR_WEB: termo]` ou `[BUSCAR_VIDEO: termo]`, o servidor processa as tags automaticamente e retorna os resultados nos campos `busca_web` e `busca_video` do JSON de `/chat`. O app nativo:
+
+1. Exibe os resultados de busca web como uma lista numerada na conversa.
+2. Abre o vídeo no player nativo `MPMoviePlayerController` (sem UIWebView), direto da URL `.mp4` do servidor.
+3. Abre qualquer link da web em um `UIWebView` próprio que carrega `GET /browse?url=...` do servidor, evitando erros de certificado SSL no Safari antigo.
+
+A navegação e o player são liberados da memória no `didReceiveMemoryWarning` para proteger os 256 MB de RAM do iPad 1.
+
 ## Subir para o GitHub
 
 O repositório local já está inicializado e com o primeiro commit feito. Crie um repositório **vazio** chamado `luna-cloud` no GitHub (sem README, sem .gitignore) e rode dentro da pasta `luna-cloud`:

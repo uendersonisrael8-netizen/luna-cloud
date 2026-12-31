@@ -1907,7 +1907,10 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                    }
                                    NSString *tituloSeguro = [titulo stringByReplacingOccurrencesOfString:@"%" withString:@"%%"];
                                    NSString *resumoSeguro = [resumo stringByReplacingOccurrencesOfString:@"%" withString:@"%%"];
-                                   NSString *linha = [NSString stringWithFormat:@"%lu. %@\n%@\n%@", (unsigned long)(i + 1), tituloSeguro, resumoSeguro];
+                                   NSMutableString *linha = [NSMutableString stringWithFormat:@"%lu. ", (unsigned long)(i + 1)];
+                                   [linha appendString:tituloSeguro];
+                                   [linha appendString:@"\n"];
+                                   [linha appendString:resumoSeguro];
                                    [linhas addObject:linha];
                                    // Guarda o link para abertura posterior (apenas o primeiro eh clicavel por now).
                                    if (i == 0) {
@@ -2017,7 +2020,10 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         }
         NSString *tituloSeguro = [titulo stringByReplacingOccurrencesOfString:@"%" withString:@"%%"];
         NSString *resumoSeguro = [resumo stringByReplacingOccurrencesOfString:@"%" withString:@"%%"];
-        NSString *linha = [NSString stringWithFormat:@"%lu. %@\n%@\n%@", (unsigned long)(i + 1), tituloSeguro, resumoSeguro];
+        NSMutableString *linha = [NSMutableString stringWithFormat:@"%lu. ", (unsigned long)(i + 1)];
+        [linha appendString:tituloSeguro];
+        [linha appendString:@"\n"];
+        [linha appendString:resumoSeguro];
         [linhas addObject:linha];
         if (i == 0) {
             self.ultimoLinkBusca = link;

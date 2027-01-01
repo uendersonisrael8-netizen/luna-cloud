@@ -5,32 +5,32 @@
 
 @interface LunaChatViewController : UIViewController
 
-// Propriedades principais
-@property (nonatomic, strong) UIView *headerView;
-@property (nonatomic, strong) UIButton *composeButton;
-@property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *connectionLabel;
-@property (nonatomic, strong) UIButton *configButton;
-@property (nonatomic, strong) UIView *headerSeparator;
-@property (nonatomic, strong) UITableView *tableView;
-@property (nonatomic, strong) UIView *composerView;
-@property (nonatomic, strong) UIView *composerSeparator;
-@property (nonatomic, strong) UIView *inputPillView;
-@property (nonatomic, strong) UITextField *inputField;
-@property (nonatomic, strong) UIButton *sendButton;
-@property (nonatomic, strong) UIButton *microphoneButton;
-@property (nonatomic, strong) UIView *voicePanelView;
-@property (nonatomic, strong) UILabel *voiceTranscriptLabel;
-@property (nonatomic, strong) UIButton *voiceEndButton;
-@property (nonatomic, strong) UIActivityIndicatorView *voiceSpinner;
+// Propriedades principais (usar retain para compatibilidade iOS 7)
+@property (nonatomic, retain) UIView *headerView;
+@property (nonatomic, retain) UIButton *composeButton;
+@property (nonatomic, retain) UILabel *titleLabel;
+@property (nonatomic, retain) UILabel *connectionLabel;
+@property (nonatomic, retain) UIButton *configButton;
+@property (nonatomic, retain) UIView *headerSeparator;
+@property (nonatomic, retain) UITableView *tableView;
+@property (nonatomic, retain) UIView *composerView;
+@property (nonatomic, retain) UIView *composerSeparator;
+@property (nonatomic, retain) UIView *inputPillView;
+@property (nonatomic, retain) UITextField *inputField;
+@property (nonatomic, retain) UIButton *sendButton;
+@property (nonatomic, retain) UIButton *microphoneButton;
+@property (nonatomic, retain) UIView *voicePanelView;
+@property (nonatomic, retain) UILabel *voiceTranscriptLabel;
+@property (nonatomic, retain) UIButton *voiceEndButton;
+@property (nonatomic, retain) UIActivityIndicatorView *voiceSpinner;
 
 // Navegador proprio (modo leitura) para iOS 7
-@property (nonatomic, strong) UIWebView *browserWebView;
-@property (nonatomic, strong) UIView *browserContainerView;
+@property (nonatomic, retain) UIWebView *browserWebView;
+@property (nonatomic, retain) UIView *browserContainerView;
 @property (nonatomic, assign) BOOL browserVisible;
 
 // Player nativo de video para iOS 7
-@property (nonatomic, strong) MPMoviePlayerController *videoPlayer;
+@property (nonatomic, retain) MPMoviePlayerController *videoPlayer;
 @property (nonatomic, assign) BOOL videoPlayerReady;
 @property (nonatomic, copy) NSString *ultimoLinkBusca;
 

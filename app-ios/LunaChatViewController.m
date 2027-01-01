@@ -571,7 +571,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 #pragma mark - Controlador
 
-@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, LunaVoiceClientDelegate>
+@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, LunaVoiceClientDelegate, UIWebViewDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIButton *composeButton;
@@ -1989,6 +1989,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 }
 
 // Exibe resultados de busca web ja recebidos do servidor (nao faz nova requisicao HTTP).
+// Abre automaticamente o navegador leve com o primeiro resultado para iOS 7.
 - (void)exibirResultadosBuscaWeb:(NSString *)termo resultados:(NSArray *)resultados {
     if (resultados == nil || [resultados count] == 0) {
         [self addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados agora."];
@@ -1996,6 +1997,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     NSMutableArray *linhas = [NSMutableArray array];
     NSUInteger limite = MIN([resultados count], kLunaMaxBuscaResultados);
+    NSString *primeiroLink = nil;
     for (NSUInteger i = 0; i < limite; i += 1) {
         NSDictionary *item = [resultados objectAtIndex:i];
         if (![item isKindOfClass:[NSDictionary class]]) {
@@ -2024,6 +2026,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         [linha appendString:resumoSeguro];
         [linhas addObject:linha];
         if (i == 0) {
+            primeiroLink = link;
             self.ultimoLinkBusca = link;
         }
     }
@@ -2033,6 +2036,15 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     NSString *texto = [NSString stringWithFormat:@"Resultados da busca por \"%@\":\n%@", termo, [linhas componentsJoinedByString:@"\n\n"]];
     [self addMessageWithRole:LunaMessageRoleNotice text:texto];
+
+    // Abre automaticamente o primeiro resultado no navegador leve (compatível iOS 7)
+    if (primeiroLink != nil) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (primeiroLink != nil && self.browserVisible == NO) {
+                [self abrirNavegadorLeveParaUrl:primeiroLink];
+            }
+        });
+    }
 }
 
 // Abre o navegador proprio (UIWebView) carregando /browse?url=... do servidor.
@@ -2061,6 +2073,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     self.browserWebView.scalesPageToFit = YES;
     self.browserWebView.dataDetectorTypes = UIDataDetectorTypeLink;
     self.browserWebView.backgroundColor = [UIColor whiteColor];
+    self.browserWebView.delegate = self;
     [self.browserContainerView addSubview:self.browserWebView];
 
     // Botao fechar sobreposto ao navegador.
@@ -2529,6 +2542,45 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     [self addMessageWithRole:LunaMessageRoleNotice text:message];
     [self handleTransportFailure];
+}
+
+#pragma mark - UIWebViewDelegate
+
+// Intercepta navegação para abrir links externos no navegador leve
+- (BOOL)webView:(UIWebView *)webView shouldStartLoadWithRequest:(NSURLRequest *)request navigationType:(UIWebViewNavigationType)navigationType {
+    if (webView != self.browserWebView) {
+        return YES;
+    }
+
+    NSURL *url = [request URL];
+    NSString *urlString = [url absoluteString];
+
+    // Se for URL do nosso proxy de navegação, permite carregar
+    if ([urlString hasPrefix:[self configuredServerBaseURL]] || 
+        [urlString hasPrefix:@"http://luna-cloud"] || 
+        [urlString hasPrefix:@"https://luna-cloud"]) {
+        return YES;
+    }
+
+    // Para URLs externos, abre no navegador leve
+    NSString *host = [[url host] lowercaseString];
+    if ([host hasSuffix:@".com"] || [host hasSuffix:@".org"] || [host hasSuffix:@".net"] ||
+        [host hasSuffix:@".br"] || [host hasSuffix:@".gov"] || [host hasSuffix:@".edu"] ||
+        [host hasSuffix:@"luna-"] || [urlString rangeOfString:@"http"].location == 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (self.browserVisible && webView == self.browserWebView) {
+                [self abrirNavegadorLeveParaUrl:urlString];
+            }
+        });
+        return NO;
+    }
+
+    return YES;
+}
+
+// Libera recursos quando o WebView sai
+- (void)webViewDidFinishLoad:(UIWebView *)webView {
+    // Não precisa fazer nada especial aqui
 }
 
 @end

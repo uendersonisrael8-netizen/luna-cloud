@@ -103,9 +103,48 @@ const VIDEO_TIMEOUT_MS = 20000;
 const BROWSE_MAX_BYTOS = 256 * 1024;
 const BROWSE_TIMEOUT_MS = 15000;
 
+// YT-DLP: caminho para o binário e URL de download
+const YTDLP_PATH = process.env.YTDLP_PATH || '/tmp/yt-dlp';
+const YTDLP_DOWNLOAD_URL = 'https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp';
+
 // Tags que a IA pode inserir na resposta para acionar buscas no app nativo.
 const TAG_BUSCAR_WEB = '[BUSCAR_WEB:';
 const TAG_BUSCAR_VIDEO = '[BUSCAR_VIDEO:';
+
+// Função para baixar yt-dlp automaticamente se não existir
+const fs = require('fs');
+const { exec } = require('child_process');
+
+async function garantirYtDlp() {
+  return new Promise((resolve, reject) => {
+    // Verifica se o arquivo já existe
+    fs.access(YTDLP_PATH, fs.constants.X_OK, (err) => {
+      if (!err) {
+        // Arquivo existe e é executável
+        console.log('[Luna] yt-dlp já está disponível em ' + YTDLP_PATH);
+        return resolve(YTDLP_PATH);
+      }
+
+      // Arquivo não existe ou não é executável - tenta baixar
+      console.log('[Luna] yt-dlp não encontrado. Baixando para ' + YTDLP_PATH + '...');
+      
+      // Baixa o arquivo
+      exec('curl -L ' + YTDLP_DOWNLOAD_URL + ' -o ' + YTDLP_PATH + ' && chmod a+rx ' + YTDLP_PATH, 
+        { timeout: VIDEO_TIMEOUT_MS },
+        (downloadErr) => {
+          if (downloadErr) {
+            console.error('[Luna] Falha ao baixar yt-dlp:', downloadErr.message);
+            return resolve(null); // Resolve com null - o endpoint /video informará que não está disponível
+          }
+          console.log('[Luna] yt-dlp baixado com sucesso para ' + YTDLP_PATH);
+          resolve(YTDLP_PATH);
+        }
+      );
+    });
+  });
+}
+
+// Inicializa yt-dlp no startup (não aguarda por completo para não bloquear)
 
 const PERSONALIDADE = [
   'Você é a Luna, uma assistente amigável, inteligente e direta.',
@@ -738,6 +777,12 @@ function ehUrlVideoPlataforma(texto) {
 }
 
 async function extrairVideoDireto(entrada) {
+  // Garante que yt-dlp está disponível (baixa se necessário)
+  const ytDlpPath = await garantirYtDlp();
+  if (!ytDlpPath) {
+    throw new Error('yt-dlp não está disponível e não foi possível baixar.');
+  }
+
   // Tenta chamar o binário yt-dlp se estiver instalado no servidor.
   return new Promise(function (resolver, rejeitar) {
     const args = [
@@ -750,20 +795,20 @@ async function extrairVideoDireto(entrada) {
       '--quiet',
       entrada
     ];
-    execFile('yt-dlp', args, { timeout: VIDEO_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, function (erro, stdout, stderr) {
+    execFile(ytDlpPath, args, { timeout: VIDEO_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024 }, function (erro, stdout, stderr) {
       if (erro) {
-        rejeitar(new Error('yt-dlp nao disponível ou falhou: ' + (erro && erro.message ? erro.message : String(erro))));
+        rejeitar(new Error('yt-dlp nao disponivel ou falhou: ' + (erro && erro.message ? erro.message : String(erro))));
         return;
       }
       const linhas = String(stdout || '').split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
       if (linhas.length < 2) {
-        rejeitar(new Error('yt-dlp nao retornou URL de vídeo.'));
+        rejeitar(new Error('yt-dlp nao retornou URL de video.'));
         return;
       }
       const urlVideo = linhas[linhas.length - 1];
-      const titulo = linhas.slice(0, linhas.length - 1).join(' ').slice(0, 200) || 'Vídeo';
+      const titulo = linhas.slice(0, linhas.length - 1).join(' ').slice(0, 200) || 'Video';
       if (!/^https?:\/\//i.test(urlVideo)) {
-        rejeitar(new Error('yt-dlp retornou URL inválida.'));
+        rejeitar(new Error('yt-dlp retornou URL invalida.'));
         return;
       }
       resolver({ url: urlVideo, titulo: titulo });
@@ -1855,9 +1900,10 @@ app.get('/search', async function buscarWeb(req, res) {
 });
 
 // ===========================================================================
-// Rota /video - extrator de vídeo compatível com iPad 1 (yt-dlp -> MP4 H.264/AAC)
+// Rota /video - extrator de vídeo + proxy HTTP para iOS 7 / iPad 1
 // Aceita /video?q=termo (busca no YouTube) ou /video?url=... (URL direta)
-// Retorna: { url: "https://...mp4", titulo: "...", formato: "mp4/h264/aac" }
+// Faz proxy HTTP direto pelo servidor para evitar bloqueios TLS 1.0/CORS no iPad 1
+// Retorna: { url: "http://server/proxy-video?url=...", titulo: "...", formato: "mp4/h264/aac" }
 // ===========================================================================
 
 app.get('/video', async function extrairVideo(req, res) {
@@ -1867,6 +1913,8 @@ app.get('/video', async function extrairVideo(req, res) {
     const urlDireta = typeof req.query.url === 'string' ? req.query.url.trim() : '';
 
     let entrada = '';
+    let videoOrigem = null;
+
     if (urlDireta) {
       if (!/^https?:\/\//i.test(urlDireta)) {
         return res.status(400).json({ erro: 'URL de vídeo inválida.' });
@@ -1882,9 +1930,9 @@ app.get('/video', async function extrairVideo(req, res) {
       return res.status(400).json({ erro: 'Informe o parâmetro q (termo) ou url (endereço direto do vídeo).' });
     }
 
-    let video;
+    // Primeiro tenta extrair a URL direta do vídeo via yt-dlp
     try {
-      video = await extrairVideoDireto(entrada);
+      videoOrigem = await extrairVideoDireto(entrada);
     } catch (erroYtdlp) {
       // Se yt-dlp nao estiver instalado, avisa claramente.
       return res.status(502).json({
@@ -1893,16 +1941,98 @@ app.get('/video', async function extrairVideo(req, res) {
       });
     }
 
+    if (!videoOrigem || !videoOrigem.url) {
+      return res.status(502).json({ erro: 'Nenhum vídeo encontrado.' });
+    }
+
+    // Para iOS 7 compatível, sempre usa o proxy HTTP do nosso servidor
+    // Isso evita bloqueios de TLS 1.0, TLS 1.2+ e CORS no iPad 1
+    const urlVideoOrigem = videoOrigem.url;
+    const tituloVideo = videoOrigem.titulo || 'Vídeo';
+
+    // Constrói a URL do proxy HTTP (não HTTPS) para o iPad 1
+    const proxyUrlPath = '/proxy-video?url=' + encodeURIComponent(urlVideoOrigem);
+    const proxyUrl = (typeof req.protocol === 'string' ? req.protocol : 'http') + '://' + req.get('host') + proxyUrlPath;
+
     return res.json({
-      url: video.url,
-      titulo: video.titulo || 'Vídeo',
+      url: proxyUrl,
+      titulo: tituloVideo,
       formato: 'mp4/h264/aac',
       resolucao_max: '720p',
-      origem: entrada
+      origem: urlVideoOrigem,
+      proxied: true
     });
   } catch (erro) {
     registrarErro(erro);
     return res.status(502).json({ erro: 'Não foi possível extrair o vídeo agora.' });
+  }
+});
+
+// ===========================================================================
+// Rota /proxy-video - proxy de stream de vídeo HTTP para iOS 7 / iPad 1
+// Faz download do vídeo pelo servidor e reenvia como HTTP para o iPad 1
+// Evita bloqueios de TLS 1.0/CORS que o iPad 1 não suporta.
+// ===========================================================================
+
+app.get('/proxy-video', async function proxyVideo(req, res) {
+  const urlVideo = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+  if (!urlVideo) {
+    return res.status(400).json({ erro: 'Informe o parâmetro url do vídeo.' });
+  }
+  if (!/^https?:\/\//i.test(urlVideo)) {
+    return res.status(400).json({ erro: 'URL de vídeo inválida.' });
+  }
+
+  try {
+    // Faz o download do vídeo pelo servidor
+    const response = await fetchComLimite(urlVideo, {
+      'User-Agent': 'LunaCloud/2.11 (proxy para iOS 7)',
+      'Accept': '*/*',
+      'Range': 'bytes=0-10485760' // Limite a 10MB para não encher memória do iPad 1
+    }, VIDEO_TIMEOUT_MS);
+
+    if (!response.ok) {
+      return res.status(502).json({ erro: 'Falha ao baixar vídeo do origem.' });
+    }
+
+    const contentType = response.headers.get('content-type') || 'video/mp4';
+    const contentLength = response.headers.get('content-length') || '0';
+    const lengthBytes = parseInt(contentLength, 10);
+
+    // Se o vídeo for menor que 10MB, envia inteiro
+    if (lengthBytes > 0 && lengthBytes <= 10485760) {
+      const buffer = Buffer.from(await response.arrayBuffer());
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', buffer.length);
+      res.setHeader('Accept-Ranges', 'bytes');
+      return res.send(buffer);
+    }
+
+    // Para vídeos maiores, faz stream em chunks
+    res.setHeader('Content-Type', 'video/mp4');
+    res.setHeader('Transfer-Encoding', 'chunked');
+
+    const reader = response.body.getReader();
+    const encoder = new TextEncoder();
+    let chunks = 0;
+
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (chunks > 100) { // Limite de chunks para não estourar memória
+          break;
+        }
+        chunks++;
+        res.write(Buffer.from(value));
+      }
+      res.end();
+    } catch (streamErro) {
+      res.end();
+    }
+  } catch (erro) {
+    registrarErro(erro);
+    return res.status(502).json({ erro: 'Falha ao fazer proxy do vídeo.' });
   }
 });
 
@@ -1945,6 +2075,66 @@ app.get('/browse', async function navegarLeve(req, res) {
   } catch (erro) {
     registrarErro(erro);
     return res.status(502).json({ erro: 'Não foi possível carregar a página agora.' });
+  }
+});
+
+// ===========================================================================
+// Rota /read - extrator de texto e imagens redimensionadas para iOS 7 / iPad 1
+// Retorna: { titulo, html: HTML limpo, imagens: [{url, width, height}], url: urlOriginal }
+// ===========================================================================
+
+app.get('/read', async function extrairTextoELetras(req, res) {
+  res.setHeader('Cache-Control', 'no-store');
+  try {
+    const urlDestino = typeof req.query.url === 'string' ? req.query.url.trim() : '';
+    if (!urlDestino) {
+      return res.status(400).json({ erro: 'Informe o parâmetro url.' });
+    }
+    if (!/^https?:\/\//i.test(urlDestino)) {
+      return res.status(400).json({ erro: 'URL inválida. Use http:// ou https://.' });
+    }
+
+    const pagina = await buscarPaginaParaProxy(urlDestino).catch(function (erro) {
+      throw new Error('Falha ao carregar página: ' + (erro && erro.message ? erro.message : String(erro)));
+    });
+
+    if (!pagina.html) {
+      return res.json({ erro: 'Não foi possível carregar a página.', url: urlDestino });
+    }
+
+    // Extrai o título da pagina
+    const tituloMatch = pagina.html.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    const tituloPagina = tituloMatch ? limparHtml(tituloMatch[1]).slice(0, 120) : new URL(urlDestino).hostname;
+
+    // Limpa o HTML para iOS 7
+    const htmlLimpo = limparHtmlParaIos7(pagina.html, urlDestino);
+
+    // Procura por imagens no HTML limpo (URLs já redimensionadas pelo servidor)
+    const imgsEncontradas = [];
+    const imgRegex = /<img[^>]*src=["']([^"']+)["'][^>]*>/gi;
+    let match;
+    while ((match = imgRegex.exec(htmlLimpo)) !== null && imgsEncontradas.length < 3) {
+      const imgUrl = match[1];
+      if (imgUrl && /^https?:\/\//i.test(imgUrl)) {
+        imgsEncontradas.push({ url: imgUrl });
+      }
+    }
+
+    const resultado = {
+      titulo: tituloPagina,
+      html: htmlLimpo,
+      url: urlDestino,
+      observacao: 'Página limpa para iOS 7.'
+    };
+
+    if (imgsEncontradas.length > 0) {
+      resultado.imagens = imgsEncontradas;
+    }
+
+    return res.json(resultado);
+  } catch (erro) {
+    registrarErro(erro);
+    return res.status(502).json({ erro: 'Não foi possível extrair a página agora.' });
   }
 });
 

@@ -38,8 +38,8 @@ const aiVoz = new GoogleGenAI({
 });
 
 const NOME_COOKIE = 'luna_sid';
-const MAX_MENSAGENS_HISTORICO = 10;
-const MAX_TURNOS = MAX_MENSAGENS_HISTORICO / 2; // 5 trocas = 10 mensagens (5 da pessoa + 5 da Luna)
+const MAX_MENSAGENS_HISTORICO = 6;
+const MAX_TURNOS = MAX_MENSAGENS_HISTORICO / 2; // 3 trocas = 6 mensagens (3 da pessoa + 3 da Luna)
 const MAX_CARACTERES_MENSAGEM = 2000;
 const LIMITE_CORPO = '6mb';
 const MAX_SESSOES = 500;
@@ -167,8 +167,9 @@ const INSTRUCAO_FERRAMENTAS = [
   'Quando usar uma ferramenta, baseie a resposta nos dados retornados, informe que são dados atuais e destaque datas quando existirem.',
   'Identifique quando uma informação que você conhece pode estar desatualizada e prefira confirmar com a ferramenta.',
   'Nunca invente fontes, links ou dados. Os links das fontes são exibidos automaticamente pelo aplicativo, então não escreva URLs nem Markdown na resposta.',
-  'Se precisar buscar algo na web que não seja clima, use a tag [BUSCAR_WEB: termo] no final da resposta. O aplicativo vai abrir os resultados para a pessoa.',
-  'Se a pessoa pedir um vídeo ou quiser assistir algo, use a tag [BUSCAR_VIDEO: termo] no final da resposta. O aplicativo vai abrir o vídeo no player nativo do iPad.',
+  'Quando a pessoa pedir para pesquisar na web, use primeiro a busca Google Search Grounding ou a ferramenta pesquisar_web disponível; resuma naturalmente os resultados atuais, cite datas relevantes e deixe as fontes para o aplicativo exibir.',
+  'Se precisar buscar algo na web que não seja clima e ainda não usou uma ferramenta, use a tag [BUSCAR_WEB: termo] no final da resposta. O aplicativo vai abrir os resultados para a pessoa.',
+  'Se a pessoa pedir para abrir, assistir ou encontrar um vídeo, inclua [ABRIR_VIDEO: termo ou URL] no final da resposta. O aplicativo abrirá a busca móvel do YouTube ou o link direto no navegador integrado.',
   'Não use Markdown, asteriscos, cerquilhas, tabelas, blocos de código, links formatados nem emojis. Escreva texto simples.'
 ].join(' ');
 
@@ -205,7 +206,7 @@ const FERRAMENTAS_LOCAIS = [
   }
 ];
 
-// Sessões ficam apenas na memória do processo. Cada sessão guarda até 5 turnos (10 mensagens).
+// Sessões ficam apenas na memória do processo. Cada sessão guarda até 3 turnos (6 mensagens).
 const sessoes = new Map();
 
 // Guarda quando a ferramenta google_search falhou por cota/indisponibilidade
@@ -1190,10 +1191,14 @@ async function perguntarParaLuna(historico, textoUsuario, imagem) {
     passosModelo = passosParaHistorico(interacao, texto);
   }
 
-  // Detecta tags que o app nativo deve tratar: [BUSCAR_WEB: termo] e [BUSCAR_VIDEO: termo].
+  // Detecta tags estruturadas que o app nativo deve tratar.
   const buscaWebResultados = [];
   const buscaVideoResultado = {};
-  const textoSemTags = texto.replace(/\[BUSCAR_WEB:[^\]]*\]/gi, '').replace(/\[BUSCAR_VIDEO:[^\]]*\]/gi, '').replace(/\s+/g, ' ').trim();
+  let abrirVideo = '';
+  const textoSemTags = texto.replace(/\[BUSCAR_WEB:[^\]]*\]/gi, '')
+    .replace(/\[BUSCAR_VIDEO:[^\]]*\]/gi, '')
+    .replace(/\[ABRIR_VIDEO:[^\]]*\]/gi, '')
+    .replace(/\s+/g, ' ').trim();
 
   const tagsWeb = texto.match(/\[BUSCAR_WEB:\s*([^\]]+)\]/gi) || [];
   for (let i = 0; i < tagsWeb.length; i += 1) {
@@ -1210,7 +1215,15 @@ async function perguntarParaLuna(historico, textoUsuario, imagem) {
     }
   }
 
-  const tagsVideo = texto.match(/\[BUSCAR_VIDEO:\s*([^\]]+)\]/gi) || [];
+  const tagsAbrirVideo = texto.match(/\[ABRIR_VIDEO:\s*([^\]]+)\]/gi) || [];
+  if (tagsAbrirVideo.length > 0) {
+    const m = tagsAbrirVideo[0].match(/\[ABRIR_VIDEO:\s*([^\]]+)\]/i);
+    if (m) abrirVideo = m[1].trim().slice(0, 1000);
+  }
+
+  // Compatibilidade com respostas antigas: [BUSCAR_VIDEO:] continua usando
+  // o extrator MP4 nativo somente se a resposta não trouxe [ABRIR_VIDEO:].
+  const tagsVideo = abrirVideo ? [] : (texto.match(/\[BUSCAR_VIDEO:\s*([^\]]+)\]/gi) || []);
   for (let i = 0; i < tagsVideo.length; i += 1) {
     const m = tagsVideo[i].match(/\[BUSCAR_VIDEO:\s*([^\]]+)\]/i);
     if (!m) continue;
@@ -1229,13 +1242,16 @@ async function perguntarParaLuna(historico, textoUsuario, imagem) {
     break; // So processa o primeiro pedido de video por turno.
   }
 
-  const respostaTextoFinal = textoSemTags.length > 0 ? textoSemTags : texto;
+  const respostaTextoFinal = textoSemTags.length > 0
+    ? textoSemTags
+    : (abrirVideo ? 'Vou abrir o vídeo para você.' : texto);
 
   return {
     texto: respostaTextoFinal,
     fontes: fontes.slice(0, MAX_FONTES),
     busca_web: buscaWebResultados.length > 0 ? buscaWebResultados : undefined,
     busca_video: Object.keys(buscaVideoResultado).length > 0 ? buscaVideoResultado : undefined,
+    abrir_video: abrirVideo || undefined,
     turno: { usuario: passoUsuarioHistorico, modelo: passosModelo }
   };
 }
@@ -1856,6 +1872,9 @@ app.post('/chat', async function conversar(req, res) {
     }
     if (resultado.busca_video && Object.keys(resultado.busca_video).length > 0) {
       respostaJson.busca_video = resultado.busca_video;
+    }
+    if (resultado.abrir_video) {
+      respostaJson.abrir_video = resultado.abrir_video;
     }
     return res.json(respostaJson);
   } catch (erro) {

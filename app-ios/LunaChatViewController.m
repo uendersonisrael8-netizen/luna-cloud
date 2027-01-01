@@ -16,10 +16,60 @@ static NSString * const kLunaMessageCellIdentifier = @"LunaMessageCell";
 static NSString * const kLunaTypingCellIdentifier = @"LunaTypingCell";
 static NSInteger const kLunaConfigAlertTag = 1001;
 static NSUInteger const kLunaMaxMessageLength = 2000;
-static NSUInteger const kLunaMaxMessages = 20; // mantem so as ultimas 20 na tela (RAM limitada)
+static NSUInteger const kLunaMaxMessages = 6; // mantem so as ultimas 6 mensagens (RAM limitada)
 static NSUInteger const kLunaMaxBuscaResultados = 5; // limita resultados na tela (RAM limitada)
 static NSTimeInterval const kLunaBuscaTimeoutSeconds = 10.0;
 static NSTimeInterval const kLunaVideoTimeoutSeconds = 15.0;
+
+// Codifica um componente de query com APIs disponiveis no iOS 7. A API antiga
+// escapa UTF-8/espacos; os delimitadores do valor aninhado sao escapados aqui.
+static NSString *LunaEncodeQueryComponent(NSString *value) {
+    if (value == nil) return @"";
+    NSString *marcadorPercentual = @"LUNA_LITERAL_PERCENT_7D9C2A";
+    NSString *protegido = [value stringByReplacingOccurrencesOfString:@"%" withString:marcadorPercentual];
+    NSString *codificado = [protegido stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    codificado = [codificado stringByReplacingOccurrencesOfString:marcadorPercentual withString:@"%25"];
+    NSArray *delimitadores = [NSArray arrayWithObjects:@"&", @"=", @"+", @"#", @"?", nil];
+    NSArray *escapes = [NSArray arrayWithObjects:@"%26", @"%3D", @"%2B", @"%23", @"%3F", nil];
+    for (NSUInteger i = 0; i < [delimitadores count]; i += 1) {
+        codificado = [codificado stringByReplacingOccurrencesOfString:[delimitadores objectAtIndex:i]
+                                                           withString:[escapes objectAtIndex:i]];
+    }
+    return codificado;
+}
+
+static NSString *LunaEscapeURL(NSString *value) {
+    if (value == nil) return @"";
+    NSString *marcadorPercentual = @"LUNA_LITERAL_PERCENT_7D9C2A";
+    NSString *protegido = [value stringByReplacingOccurrencesOfString:@"%" withString:marcadorPercentual];
+    NSString *escapado = [protegido stringByAddingPercentEscapesUsingEncoding:NSUTF8StringEncoding];
+    return [escapado stringByReplacingOccurrencesOfString:marcadorPercentual withString:@"%25"];
+}
+
+static NSString *LunaFirstVideoURLInText(NSString *text) {
+    if ([text length] == 0) return nil;
+    NSError *error = nil;
+    NSRegularExpression *expression = [NSRegularExpression regularExpressionWithPattern:@"https?://[^\\s<>\\\"']+"
+                                                                                  options:NSRegularExpressionCaseInsensitive
+                                                                                    error:&error];
+    if (expression == nil) return nil;
+    NSArray *matches = [expression matchesInString:text options:0 range:NSMakeRange(0, [text length])];
+    NSCharacterSet *ending = [NSCharacterSet characterSetWithCharactersInString:@".,!?;:)]}"];
+    for (NSTextCheckingResult *match in matches) {
+        NSString *candidate = [text substringWithRange:[match range]];
+        while ([candidate length] > 0 && [ending characterIsMember:[candidate characterAtIndex:[candidate length] - 1]]) {
+            candidate = [candidate substringToIndex:[candidate length] - 1];
+        }
+        NSURL *url = [NSURL URLWithString:candidate];
+        NSString *host = [[url host] lowercaseString];
+        if ([host isEqualToString:@"youtu.be"] || [host hasSuffix:@".youtube.com"] ||
+            [host isEqualToString:@"youtube.com"] || [host isEqualToString:@"vimeo.com"] ||
+            [host hasSuffix:@".vimeo.com"]) {
+            return candidate;
+        }
+    }
+    return nil;
+}
 
 // Tags que a IA insere na resposta para acionar acoes no app nativo.
 static NSString * const kLunaTagBuscarWeb = @"[BUSCAR_WEB:";
@@ -282,7 +332,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @interface LunaMessageCell : UITableViewCell {
     UIView *_bubbleView;
     UIImageView *_imageView;
-    UILabel *_messageLabel;
+    UITextView *_messageLabel;
     UIView *_avatarView;
     UILabel *_avatarLabel;
     LunaMessageRole _messageRole;
@@ -290,6 +340,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     UIImage *_messageThumbnail;
 }
 - (void)configureWithMessage:(LunaMessage *)message;
+- (UITextView *)messageTextView;
 @end
 
 @interface LunaTypingCell : UITableViewCell {
@@ -328,11 +379,15 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         _imageView.userInteractionEnabled = NO;
         [self.contentView addSubview:_imageView];
 
-        _messageLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+        _messageLabel = [[UITextView alloc] initWithFrame:CGRectZero];
         _messageLabel.backgroundColor = [UIColor clearColor];
         _messageLabel.opaque = NO;
-        _messageLabel.numberOfLines = 0;
-        _messageLabel.lineBreakMode = NSLineBreakByWordWrapping;
+        _messageLabel.editable = NO;
+        _messageLabel.selectable = YES;
+        _messageLabel.scrollEnabled = NO;
+        _messageLabel.dataDetectorTypes = UIDataDetectorTypeLink;
+        _messageLabel.textContainerInset = UIEdgeInsetsZero;
+        _messageLabel.textContainer.lineFragmentPadding = 0.0f;
         [self.contentView addSubview:_messageLabel];
 
         _avatarView = [[UIView alloc] initWithFrame:CGRectZero];
@@ -385,6 +440,10 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         _avatarView.hidden = YES;
     }
     [self setNeedsLayout];
+}
+
+- (UITextView *)messageTextView {
+    return _messageLabel;
 }
 
 - (void)layoutSubviews {
@@ -571,7 +630,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 #pragma mark - Controlador
 
-@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, LunaVoiceClientDelegate, UIWebViewDelegate>
+@interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, LunaVoiceClientDelegate, UIWebViewDelegate, UITextViewDelegate>
 
 @property (nonatomic, strong) UIView *headerView;
 @property (nonatomic, strong) UIButton *composeButton;
@@ -625,11 +684,15 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @property (nonatomic, strong) UIWebView *browserWebView;
 @property (nonatomic, strong) UIView *browserContainerView;
 @property (nonatomic, assign) BOOL browserVisible;
+@property (nonatomic, assign) BOOL browserDirectNavigation;
 
 // Player nativo de video para iOS 7 (MPMoviePlayerController), sem UIWebView.
 @property (nonatomic, strong) MPMoviePlayerController *videoPlayer;
 @property (nonatomic, assign) BOOL videoPlayerReady;
 @property (nonatomic, copy) NSString *ultimoLinkBusca;
+
+- (void)abrirNavegadorLeveParaUrl:(NSString *)urlDestino usarProxy:(BOOL)usarProxy;
+- (void)abrirVideoNoNavegadorIntegrado:(NSString *)destino;
 
 @end
 
@@ -1719,6 +1782,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     LunaMessage *message = [self.messages objectAtIndex:indexPath.row];
     [cell configureWithMessage:message];
+    [cell messageTextView].delegate = self;
     return cell;
 }
 
@@ -1836,7 +1900,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     if (baseURL == nil) {
         return;
     }
-    NSString *urlString = [baseURL stringByAppendingFormat:@"/search?q=%@", [termo stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]]];
+    NSString *urlString = [baseURL stringByAppendingFormat:@"/search?q=%@", LunaEncodeQueryComponent(termo)];
     NSURL *url = [NSURL URLWithString:urlString];
     if (url == nil) {
         return;
@@ -1909,8 +1973,10 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                                    [linha appendString:tituloSeguro];
                                    [linha appendString:@"\n"];
                                    [linha appendString:resumoSeguro];
+                                    [linha appendString:@"\n"];
+                                    [linha appendString:link];
                                    [linhas addObject:linha];
-                                   // Guarda o link para abertura posterior (apenas o primeiro eh clicavel por now).
+                                   // Guarda o link para abertura posterior (mantido para compatibilidade).
                                    if (i == 0) {
                                        strongSelf.ultimoLinkBusca = link;
                                    }
@@ -1933,7 +1999,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     if (baseURL == nil) {
         return;
     }
-    NSString *urlString = [baseURL stringByAppendingFormat:@"/video?q=%@", [termo stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]]];
+    NSString *urlString = [baseURL stringByAppendingFormat:@"/video?q=%@", LunaEncodeQueryComponent(termo)];
     NSURL *url = [NSURL URLWithString:urlString];
     if (url == nil) {
         return;
@@ -1988,8 +2054,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                            }];
 }
 
-// Exibe resultados de busca web ja recebidos do servidor (nao faz nova requisicao HTTP).
-// Abre automaticamente o navegador leve com o primeiro resultado para iOS 7.
+// Exibe resultados e links tocaveis; so abre o navegador quando a pessoa toca no link.
 - (void)exibirResultadosBuscaWeb:(NSString *)termo resultados:(NSArray *)resultados {
     if (resultados == nil || [resultados count] == 0) {
         [self addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados agora."];
@@ -1997,7 +2062,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     NSMutableArray *linhas = [NSMutableArray array];
     NSUInteger limite = MIN([resultados count], kLunaMaxBuscaResultados);
-    NSString *primeiroLink = nil;
     for (NSUInteger i = 0; i < limite; i += 1) {
         NSDictionary *item = [resultados objectAtIndex:i];
         if (![item isKindOfClass:[NSDictionary class]]) {
@@ -2024,11 +2088,9 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         [linha appendString:tituloSeguro];
         [linha appendString:@"\n"];
         [linha appendString:resumoSeguro];
+        [linha appendString:@"\n"];
+        [linha appendString:link];
         [linhas addObject:linha];
-        if (i == 0) {
-            primeiroLink = link;
-            self.ultimoLinkBusca = link;
-        }
     }
     if ([linhas count] == 0) {
         [self addMessageWithRole:LunaMessageRoleNotice text:@"A busca na web não retornou resultados válidos agora."];
@@ -2036,34 +2098,57 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     }
     NSString *texto = [NSString stringWithFormat:@"Resultados da busca por \"%@\":\n%@", termo, [linhas componentsJoinedByString:@"\n\n"]];
     [self addMessageWithRole:LunaMessageRoleNotice text:texto];
-
-    // Abre automaticamente o primeiro resultado no navegador leve (compatível iOS 7)
-    if (primeiroLink != nil) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (primeiroLink != nil && self.browserVisible == NO) {
-                [self abrirNavegadorLeveParaUrl:primeiroLink];
-            }
-        });
-    }
 }
 
-// Abre o navegador proprio (UIWebView) carregando /browse?url=... do servidor.
+// Abre um vídeo por URL direta ou pesquisa pelo termo na versão móvel do YouTube.
+- (void)abrirVideoNoNavegadorIntegrado:(NSString *)destino {
+    NSString *valor = [destino stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([valor length] == 0) {
+        return;
+    }
+    NSString *valorEscapado = LunaEscapeURL(valor);
+    NSURL *urlDireta = [NSURL URLWithString:valorEscapado];
+    NSString *esquema = [[urlDireta scheme] lowercaseString];
+    if ([esquema isEqualToString:@"http"] || [esquema isEqualToString:@"https"]) {
+        [self abrirNavegadorLeveParaUrl:valorEscapado usarProxy:NO];
+        return;
+    }
+    NSString *termoCodificado = LunaEncodeQueryComponent(valor);
+    NSString *urlBusca = [NSString stringWithFormat:@"https://m.youtube.com/results?search_query=%@", termoCodificado];
+    [self abrirNavegadorLeveParaUrl:urlBusca usarProxy:NO];
+}
+
+// Links das fontes passam pelo proxy leve; URLs de vídeo podem ser carregadas
+// diretamente no UIWebView (por exemplo, os resultados móveis do YouTube).
 - (void)abrirNavegadorLeveParaUrl:(NSString *)urlDestino {
+    [self abrirNavegadorLeveParaUrl:urlDestino usarProxy:YES];
+}
+
+- (void)abrirNavegadorLeveParaUrl:(NSString *)urlDestino usarProxy:(BOOL)usarProxy {
     if (urlDestino == nil || [urlDestino length] == 0) {
         return;
     }
-    NSString *baseURL = [self configuredServerBaseURL];
-    if (baseURL == nil) {
-        return;
+    NSURL *urlParaCarregar = nil;
+    if (usarProxy) {
+        NSString *baseURL = [self configuredServerBaseURL];
+        if (baseURL == nil) {
+            return;
+        }
+        NSString *urlCodificada = LunaEncodeQueryComponent(urlDestino);
+        NSString *browseUrlString = [baseURL stringByAppendingFormat:@"/browse?url=%@", urlCodificada];
+        urlParaCarregar = [NSURL URLWithString:browseUrlString];
+    } else {
+        urlParaCarregar = [NSURL URLWithString:urlDestino];
     }
-    NSString *browseUrlString = [baseURL stringByAppendingFormat:@"/browse?url=%@", [urlDestino stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]]];
-    NSURL *browseURL = [NSURL URLWithString:browseUrlString];
-    if (browseURL == nil) {
+    NSString *esquemaParaCarregar = [[urlParaCarregar scheme] lowercaseString];
+    if (urlParaCarregar == nil || (![esquemaParaCarregar isEqualToString:@"http"] &&
+                                   ![esquemaParaCarregar isEqualToString:@"https"])) {
         return;
     }
 
     // Fecha navegador anterior se estiver aberto.
     [self fecharNavegadorLeve];
+    self.browserDirectNavigation = !usarProxy;
 
     self.browserContainerView = [[UIView alloc] initWithFrame:self.view.bounds];
     self.browserContainerView.backgroundColor = LunaBackgroundColor();
@@ -2085,7 +2170,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
     self.browserVisible = YES;
 
-    NSURLRequest *request = [NSURLRequest requestWithURL:browseURL
+    NSURLRequest *request = [NSURLRequest requestWithURL:urlParaCarregar
                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
                                      timeoutInterval:30.0];
     [self.browserWebView loadRequest:request];
@@ -2106,6 +2191,8 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         self.browserContainerView = nil;
     }
     self.browserVisible = NO;
+    self.browserDirectNavigation = NO;
+    [[NSURLCache sharedURLCache] removeAllCachedResponses];
 }
 
 // Abre o vídeo no player nativo do iOS 7 (MPMoviePlayerController), sem UIWebView.
@@ -2225,7 +2312,7 @@ static UIImage *LunaStopIconImage(CGFloat size) {
         return;
     }
     NSString *texto = [NSString stringWithFormat:@"Fontes:\n%@", [linhas componentsJoinedByString:@"\n\n"]];
-    [self addMessageWithRole:LunaMessageRoleNotice text:texto];
+    [self addMessageWithRole:LunaMessageRoleLuna text:texto];
 }
 
 #pragma mark - Conversa
@@ -2439,6 +2526,30 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     if ([[json objectForKey:@"resposta"] isKindOfClass:[NSString class]]) {
         resposta = [json objectForKey:@"resposta"];
     }
+    NSString *abrirVideo = [[json objectForKey:@"abrir_video"] isKindOfClass:[NSString class]]
+        ? [json objectForKey:@"abrir_video"] : @"";
+    // Aceita tambem a tag diretamente no texto, para compatibilidade com
+    // servidores antigos que ainda nao devolvem o campo JSON abrir_video.
+    if ([abrirVideo length] == 0 && [resposta length] > 0) {
+        NSRange inicioTag = [resposta rangeOfString:@"[ABRIR_VIDEO:" options:NSCaseInsensitiveSearch];
+        if (inicioTag.location != NSNotFound) {
+            NSUInteger inicioValor = NSMaxRange(inicioTag);
+            NSRange fimTag = [resposta rangeOfString:@"]"
+                                                 options:NSLiteralSearch
+                                                   range:NSMakeRange(inicioValor, [resposta length] - inicioValor)];
+            if (fimTag.location != NSNotFound) {
+                abrirVideo = [[resposta substringWithRange:NSMakeRange(inicioValor, fimTag.location - inicioValor)]
+                    stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                NSMutableString *respostaLimpa = [resposta mutableCopy];
+                [respostaLimpa replaceCharactersInRange:NSMakeRange(inicioTag.location, NSMaxRange(fimTag) - inicioTag.location)
+                                             withString:@""];
+                resposta = [respostaLimpa stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            }
+        }
+    }
+    if ([abrirVideo length] == 0) {
+        abrirVideo = LunaFirstVideoURLInText(resposta);
+    }
     NSString *erro = nil;
     if ([[json objectForKey:@"erro"] isKindOfClass:[NSString class]]) {
         erro = [json objectForKey:@"erro"];
@@ -2474,8 +2585,8 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                 }
             }
         }
-        // Processa resultado de busca de video enviado pelo servidor.
-        if (buscaVideo != nil) {
+        // Mantem o player nativo para respostas antigas com URL MP4 extraida.
+        if (buscaVideo != nil && [abrirVideo length] == 0) {
             id urlObj = [buscaVideo objectForKey:@"url"];
             id tituloObj = [buscaVideo objectForKey:@"titulo"];
             NSString *urlVideo = [urlObj isKindOfClass:[NSString class]] ? (NSString *)urlObj : @"";
@@ -2486,6 +2597,9 @@ static UIImage *LunaStopIconImage(CGFloat size) {
                     [self abrirVideoNoPlayerNativo:videoURL titulo:tituloVideo];
                 }
             }
+        }
+        if ([abrirVideo length] > 0) {
+            [self abrirVideoNoNavegadorIntegrado:abrirVideo];
         }
         return;
     }
@@ -2544,6 +2658,19 @@ static UIImage *LunaStopIconImage(CGFloat size) {
     [self handleTransportFailure];
 }
 
+#pragma mark - Links clicaveis nas mensagens
+
+- (BOOL)textView:(UITextView *)textView shouldInteractWithURL:(NSURL *)URL inRange:(NSRange)characterRange {
+    if (URL == nil) {
+        return NO;
+    }
+    NSString *esquema = [[URL scheme] lowercaseString];
+    if ([esquema isEqualToString:@"http"] || [esquema isEqualToString:@"https"]) {
+        [self abrirNavegadorLeveParaUrl:[URL absoluteString]];
+    }
+    return NO;
+}
+
 #pragma mark - UIWebViewDelegate
 
 // Intercepta navegação para abrir links externos no navegador leve
@@ -2554,6 +2681,9 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
     NSURL *url = [request URL];
     NSString *urlString = [url absoluteString];
+    if (self.browserDirectNavigation) {
+        return YES;
+    }
 
     // Se for URL do nosso proxy de navegação, permite carregar
     if ([urlString hasPrefix:[self configuredServerBaseURL]] || 

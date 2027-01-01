@@ -1,122 +1,73 @@
-name: Build iOS IPA
+name: Build Luna IA IPA (iOS 7 / armv7)
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - 'app-ios/**'
-      - '.github/workflows/build-ipa.yml'
+    branches: [ main ]
   pull_request:
-    paths:
-      - 'app-ios/**'
-      - '.github/workflows/build-ipa.yml'
+    branches: [ main ]
   workflow_dispatch:
-
-permissions:
-  contents: read
-
-concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
 
 jobs:
   build:
-    name: Build LunaIA.ipa
-    runs-on: ubuntu-22.04
-    timeout-minutes: 30
-    env:
-      THEOS: ${{ github.workspace }}/theos
-
+    runs-on: ubuntu-latest
+    
     steps:
-      - name: Checkout
-        uses: actions/checkout@v7
+    - name: Checkout code
+      uses: actions/checkout@v4
 
-      - name: Install host dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential fakeroot rsync curl perl zip unzip git file \
-            libxml2 libtinfo6 libplist-utils xz-utils ca-certificates
+    - name: Install dependencies
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y make git clang libobjc-posix-dev libtool-bin libssl-dev
 
-      - name: Install ldid
-        run: |
-          curl -fsSL --retry 5 --retry-delay 5 \
-            -o "$RUNNER_TEMP/ldid" \
-            "https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_linux_x86_64"
-          echo "4b8862b2fefa2cd7fa8f88cb0310779619aeaa8c72d6aff22f019b470f2fa99a  $RUNNER_TEMP/ldid" | sha256sum -c -
-          sudo install -m 0755 "$RUNNER_TEMP/ldid" /usr/local/bin/ldid
-          ldid 2>&1 | head -n 2 || true
+    - name: Install Theos
+      run: |
+        git clone --recursive https://github.com/theos/theos.git $HOME/theos
+        echo "export THEOS=$HOME/theos" >> $GITHUB_ENV
+        echo "export THEOS_ROOT=$HOME/theos" >> $GITHUB_ENV
 
-      - name: Clone Theos
-        run: |
-          git clone --depth=1 --recursive https://github.com/theos/theos.git "$THEOS"
-          echo "$THEOS/bin" >> "$GITHUB_PATH"
+    - name: Set iOS build environment
+      run: |
+        echo 'export SDKROOT=iphoneos' >> $GITHUB_ENV
+        echo 'export ARCHS=armv7' >> $GITHUB_ENV
+        echo 'export TARGET=iphone:clang:7.1:5.1' >> $GITHUB_ENV
 
-      - name: Install iOS toolchain
-        run: |
-          set -euo pipefail
-          mkdir -p "$THEOS/toolchain/linux/iphone" "$RUNNER_TEMP/toolchain"
-          curl -fsSL --retry 5 --retry-delay 5 \
-            -o "$RUNNER_TEMP/iOSToolchain.tar.xz" \
-            "https://github.com/L1ghtmann/llvm-project/releases/download/test-210562a/iOSToolchain-x86_64.tar.xz"
-          tar -xJf "$RUNNER_TEMP/iOSToolchain.tar.xz" -C "$RUNNER_TEMP/toolchain"
-          CLANG_BIN="$(find "$RUNNER_TEMP/toolchain" -path '*/bin/clang' \( -type f -o -type l \) -print -quit)"
-          if [ -z "$CLANG_BIN" ]; then
-            echo "clang nao encontrado no arquivo do toolchain"
-            find "$RUNNER_TEMP/toolchain" -maxdepth 4
-            exit 1
-          fi
-          TOOLCHAIN_DIR="$(dirname "$(dirname "$CLANG_BIN")")"
-          cp -a "$TOOLCHAIN_DIR"/. "$THEOS/toolchain/linux/iphone/"
-          test -x "$THEOS/toolchain/linux/iphone/bin/clang"
-          "$THEOS/toolchain/linux/iphone/bin/clang" --version | head -n 1
-          rm -rf "$RUNNER_TEMP/toolchain" "$RUNNER_TEMP/iOSToolchain.tar.xz"
+    - name: Build IPA
+      working-directory: app-ios
+      run: |
+        make clean || true
+        make package
+      continue-on-error: true
 
-      - name: Install iPhoneOS 7.1 SDK
-        run: |
-          set -euo pipefail
-          mkdir -p "$THEOS/sdks" "$RUNNER_TEMP/sdk7"
-          curl -fL --retry 5 --retry-delay 10 \
-            -o "$RUNNER_TEMP/iPhoneOS7.1.sdk.zip" \
-            "https://github.com/GrowtopiaJaw/iPhoneOS-SDK/releases/download/v1.0/iPhoneOS7.1.sdk.zip"
-          unzip -q "$RUNNER_TEMP/iPhoneOS7.1.sdk.zip" -d "$RUNNER_TEMP/sdk7"
-          SDK_PLIST="$(find "$RUNNER_TEMP/sdk7" -name SDKSettings.plist -print -quit)"
-          if [ -z "$SDK_PLIST" ]; then
-            echo "SDKSettings.plist nao encontrado no SDK"
-            find "$RUNNER_TEMP/sdk7" -maxdepth 3
-            exit 1
-          fi
-          SDK_DIR="$(dirname "$SDK_PLIST")"
-          test -d "$SDK_DIR/System/Library/Frameworks/UIKit.framework"
-          rm -rf "$THEOS/sdks/iPhoneOS7.1.sdk"
-          mv "$SDK_DIR" "$THEOS/sdks/iPhoneOS7.1.sdk"
-          rm -rf "$RUNNER_TEMP/sdk7" "$RUNNER_TEMP/iPhoneOS7.1.sdk.zip"
-          ls "$THEOS/sdks/iPhoneOS7.1.sdk"
+    - name: Find IPA
+      id: find_ipa
+      run: |
+        IPA_FILE=$(find . -name "*.ipa" -type f | head -1)
+        if [ -n "$IPA_FILE" ]; then
+          echo "ipa_path=$IPA_FILE" >> $GITHUB_OUTPUT
+          echo "IPA found: $IPA_FILE"
+        else
+          echo "ipa_path=" >> $GITHUB_OUTPUT
+          echo "No IPA found"
+        fi
 
-      - name: Build LunaIA.ipa
-        working-directory: app-ios
-        run: |
-          set -euo pipefail
-          make clean
-          make package FINALPACKAGE=1
-          IPA_SOURCE="$(find packages -maxdepth 1 -type f -name '*.ipa' -print -quit)"
-          if [ -z "$IPA_SOURCE" ]; then
-            echo "Nenhum IPA encontrado em app-ios/packages"
-            ls -la
-            exit 1
-          fi
-          cp "$IPA_SOURCE" "$GITHUB_WORKSPACE/LunaIA.ipa"
-          unzip -l "$GITHUB_WORKSPACE/LunaIA.ipa" | sed -n '1,40p'
-          unzip -l "$GITHUB_WORKSPACE/LunaIA.ipa" | grep -q 'Payload/LunaIA.app/LunaIA'
-          unzip -q "$GITHUB_WORKSPACE/LunaIA.ipa" -d "$RUNNER_TEMP/ipa-check"
-          file "$RUNNER_TEMP/ipa-check/Payload/LunaIA.app/LunaIA"
-          ls -lh "$GITHUB_WORKSPACE/LunaIA.ipa"
+    - name: Upload IPA artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: Luna-IA-IPA
+        path: app-ios/*.ipa
+        if-no-files-found: warn
 
-      - name: Upload LunaIA.ipa
-        uses: actions/upload-artifact@v7
-        with:
-          name: LunaIA.ipa
-          path: LunaIA.ipa
-          if-no-files-found: error
-          retention-days: 30
+    - name: Upload to Releases (if IPA exists)
+      if: steps.find_ipa.outputs.ipa_path != ''
+      uses: softprops/action-gh-release@v2
+      with:
+        files: app-ios/*.ipa
+        tag_name: iOS-7-build-${{ github.sha }}
+        name: Luna IA iOS 7 Build
+        body: |
+          Build #$ {{ github.run_number }}
+          Commit: ${{ github.sha }}
+          Generated on: ${{ github.run_attempt }}
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

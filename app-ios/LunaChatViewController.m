@@ -632,21 +632,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 
 @interface LunaChatViewController () <UITextFieldDelegate, UIAlertViewDelegate, NSURLConnectionDataDelegate, UITableViewDataSource, UITableViewDelegate, LunaVoiceClientDelegate, UIWebViewDelegate, UITextViewDelegate>
 
-@property (nonatomic, strong) UIView *headerView;
-@property (nonatomic, strong) UIButton *composeButton;
-@property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *connectionLabel;
-@property (nonatomic, strong) UIButton *configButton;
-@property (nonatomic, strong) UIView *headerSeparator;
-
-@property (nonatomic, strong) UITableView *tableView;
-
-@property (nonatomic, strong) UIView *composerView;
-@property (nonatomic, strong) UIView *composerSeparator;
-@property (nonatomic, strong) UIView *inputPillView;
-@property (nonatomic, strong) UITextField *inputField;
-@property (nonatomic, strong) UIButton *sendButton;
-
 @property (nonatomic, strong) NSMutableArray *messages;
 @property (nonatomic, strong) NSURLConnection *connection;
 @property (nonatomic, strong) NSMutableData *responseData;
@@ -666,11 +651,6 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @property (nonatomic, assign) NSTimeInterval reconnectDelay;
 @property (nonatomic, assign) BOOL unavailableNoticeShown;
 
-@property (nonatomic, strong) UIButton *microphoneButton;
-@property (nonatomic, strong) UIView *voicePanelView;
-@property (nonatomic, strong) UILabel *voiceTranscriptLabel;
-@property (nonatomic, strong) UIButton *voiceEndButton;
-@property (nonatomic, strong) UIActivityIndicatorView *voiceSpinner;
 @property (nonatomic, assign) BOOL voiceReady;
 @property (nonatomic, strong) LunaVoiceClient *voiceClient;
 @property (nonatomic, assign) BOOL voiceActive;
@@ -679,17 +659,8 @@ static UIImage *LunaStopIconImage(CGFloat size) {
 @property (nonatomic, copy) NSString *voiceLunaText;
 @property (nonatomic, strong) NSMutableArray *voiceHistory;
 
-// Navegador proprio (modo leitura) para iOS 7: UIWebView leve que carrega
-// /browse?url=... do servidor, evitando erros de certificado SSL no Safari antigo.
-@property (nonatomic, strong) UIWebView *browserWebView;
-@property (nonatomic, strong) UIView *browserContainerView;
-@property (nonatomic, assign) BOOL browserVisible;
+// As propriedades públicas do navegador e do player estao declaradas no .h.
 @property (nonatomic, assign) BOOL browserDirectNavigation;
-
-// Player nativo de video para iOS 7 (MPMoviePlayerController), sem UIWebView.
-@property (nonatomic, strong) MPMoviePlayerController *videoPlayer;
-@property (nonatomic, assign) BOOL videoPlayerReady;
-@property (nonatomic, copy) NSString *ultimoLinkBusca;
 
 - (void)abrirNavegadorLeveParaUrl:(NSString *)urlDestino usarProxy:(BOOL)usarProxy;
 - (void)abrirVideoNoNavegadorIntegrado:(NSString *)destino;

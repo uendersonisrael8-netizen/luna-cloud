@@ -5,7 +5,9 @@
   "description": "API ponte e interface de chat ultraleve da Luna para Gemini, compatível com Safari antigo (iOS 5/7).",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "postinstall": "node download-yt-dlp.js",
+    "download-yt-dlp": "node download-yt-dlp.js"
   },
   "engines": {
     "node": ">=22.0.0"
